@@ -1,102 +1,59 @@
-<!--
-  YohakuSama / GitHub profile
-  Self-hosted SVG assets. No third-party statistics services or visitor counters.
-  Place this file at the root of the public YohakuSama/YohakuSama repository.
--->
+# Yohaku Kernel | Fedora Atomic Zen 4
 
-<div align="center">
-  <picture>
-    <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="./assets/hero-mobile-dark.svg" />
-    <source media="(max-width: 600px)" srcset="./assets/hero-mobile-light.svg" />
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/hero-dark.svg" />
-    <img src="./assets/hero-light.svg" width="100%" alt="Yohaku — Exploring ideas, building useful things." />
-  </picture>
-</div>
+**0.1.0-dev — experimental candidate, NOT an installation-ready release.**
 
-<br />
+Target: Fedora 45 Kinoite x86_64 on AMD Zen 4, including Ryzen 9 7945HX and NVIDIA RTX 4060 laptops. Main branch/profile is unchanged. No host configuration is modified by this repository.
 
-<div align="center">
-  <h3>你好，我是余白。 / Hi, I'm Yohaku.</h3>
-  <p>探索不同的技术方向，把想法做成项目，也分享自己的实践与成果。<br />
-  Exploring technology, turning ideas into projects, and sharing what I build.</p>
-  <p>
-    <a href="https://github.com/YohakuSama/loonkit">LoonKit</a>
-    &nbsp; · &nbsp;
-    <a href="https://github.com/YohakuSama/stashkit">StashKit</a>
-    &nbsp; · &nbsp;
-    <a href="https://github.com/YohakuSama?tab=repositories">All repositories</a>
-  </p>
-</div>
+## Current integration
 
-<br />
+- Base: CachyOS Linux 7.3.7, tag `cachyos-7.3.7-2` (exact commit locked).
+- Fedora packaging: CachyOS COPR RPM spec, local snapshots with verified Git blob identifiers.
+- Zen 4: `CONFIG_MZEN4=y` selects the kernel's actual `-march=znver4` implementation. Not merely x86-64-v3.
+- BORE, 1000 Hz, sched_ext; default GCC candidate, optional LLVM ThinLTO profile.
+- OGC: `v7.3.6-ogc1` CPU grouping / managed IRQ stability fix. The original `lib/group_cpus.c` blob is identical in the upstream 7.3.6 baseline and CachyOS 7.3.7. The selected OGC version is vendored as a byte-exact snapshot; CI constructs and tests a single patch against that preimage.
+- Shared changes: the OGC and CachyOS versions of `arch/x86/kernel/tsc_sync.c` and `drivers/gpu/drm/drm_atomic_uapi.c` have identical Git blobs. They are already present; no second patch.
+- Exclude unrelated handheld-specific patches. No wholesale DRM, USB, HID or IOMMU overwrite. In particular, Logitech G920 force-feedback has different implementations; the newer CachyOS xHCI core also has a different preimage. Those need independent review, not file replacement.
+- SELinux, Btrfs, OverlayFS, dm-crypt, dm-verity, fs-verity, EFI, signed-module enforcement, integrity lockdown and trusted keyring configuration are explicit build gates.
+- Keep NVIDIA driver integration out of the unsigned initial kernel artifacts. No Nouveau/Nova or proprietary NVIDIA module is installed by this repository. The full upstream kernel may contain unused in-tree drivers; final deployment must ensure only NVIDIA Open binds the discrete GPU.
 
-### Selected work / 精选项目
+## Audit and build
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <a href="https://github.com/YohakuSama/loonkit">
-        <picture>
-          <source media="(prefers-color-scheme: dark)" srcset="./assets/loonkit-dark.svg" />
-          <img src="./assets/loonkit-light.svg" width="100%" alt="LoonKit project card" />
-        </picture>
-      </a>
-      <p>面向 Loon 的规则分流配置与网络辅助工具。按服务管理策略组，提供节点选路、出口检查和 DNS 诊断。</p>
-      <p>
-        <a href="https://github.com/YohakuSama/loonkit#快速开始">快速开始</a> ·
-        <a href="https://github.com/YohakuSama/loonkit/tree/main/docs">文档</a> ·
-        <a href="https://github.com/YohakuSama/loonkit/releases">版本</a>
-      </p>
-    </td>
-    <td width="50%" valign="top">
-      <a href="https://github.com/YohakuSama/stashkit">
-        <picture>
-          <source media="(prefers-color-scheme: dark)" srcset="./assets/stashkit-dark.svg" />
-          <img src="./assets/stashkit-light.svg" width="100%" alt="StashKit project card" />
-        </picture>
-      </a>
-      <p>面向 Stash 的模块化 YAML 配置。以远程规则集组织服务分流，保留清晰的策略优先级与可追踪的更新流程。</p>
-      <p>
-        <a href="https://github.com/YohakuSama/stashkit#快速开始">快速开始</a> ·
-        <a href="https://github.com/YohakuSama/stashkit/tree/main/docs">文档</a> ·
-        <a href="https://github.com/YohakuSama/stashkit/releases">版本</a>
-      </p>
-    </td>
-  </tr>
-</table>
+On a machine with Git and Python 3:
 
-### How I build / 我的探索与实践
+```bash
+python3 prepare.py --topdir ./audit --profile gcc
+python3 prepare.py --topdir ./audit-lto --profile thinlto
+```
 
-<table>
-  <tr>
-    <td width="33%" valign="top"><strong>01 / Explore</strong><br /><sub>保持好奇，持续接触不同领域的技术与新想法。</sub></td>
-    <td width="33%" valign="top"><strong>02 / Build</strong><br /><sub>把想法做成实际项目，关注清晰的设计与使用体验。</sub></td>
-    <td width="33%" valign="top"><strong>03 / Improve</strong><br /><sub>通过文档、自动化和持续维护，让作品不断改进。</sub></td>
-  </tr>
-</table>
+Full RPM build in disposable Fedora 45 container/VM (requires internet and substantial disk/CPU):
 
-### Tools from these projects / 这些项目使用的技术
+```bash
+dnf -y install git python3 rpm-build rpmdevtools dnf5-plugins cpio zstd findutils diffutils patch curl
+bash build.sh gcc ./out
+```
 
-<p>
-  <img src="https://img.shields.io/badge/YAML-171717?style=flat-square&amp;logo=yaml&amp;logoColor=white" alt="YAML" />
-  <img src="https://img.shields.io/badge/JavaScript-171717?style=flat-square&amp;logo=javascript&amp;logoColor=F7DF1E" alt="JavaScript" />
-  <img src="https://img.shields.io/badge/Python-171717?style=flat-square&amp;logo=python&amp;logoColor=3776AB" alt="Python" />
-  <img src="https://img.shields.io/badge/GitHub_Actions-171717?style=flat-square&amp;logo=githubactions&amp;logoColor=2088FF" alt="GitHub Actions" />
-</p>
+GitHub Actions is configured to audit both profiles, then compile the GCC candidate on a push; ThinLTO is a manual choice. Artifacts include RPMs/SRPMs, checksums, config and logs. A source audit is not a compile or boot test. No release publication, installer or automatic host upgrade is enabled.
 
-<p>
-  <a href="https://github.com/YohakuSama/loonkit/actions/workflows/ci.yml"><img src="https://github.com/YohakuSama/loonkit/actions/workflows/ci.yml/badge.svg" alt="LoonKit CI" /></a>
-  &nbsp;
-  <a href="https://github.com/YohakuSama/stashkit/actions/workflows/ci.yml"><img src="https://github.com/YohakuSama/stashkit/actions/workflows/ci.yml/badge.svg" alt="StashKit CI" /></a>
-</p>
+## Release gates (not yet passed)
 
----
+1. All selected patches apply with zero fuzz; full Fedora 45 RPM build passes.
+2. Compose the kernel and matching devel RPMs in a throwaway Kinoite deployment; test initramfs, OSTree/ComposeFS, LUKS, Btrfs, rollback and read-only /boot.
+3. Locally sign the EFI kernel image with a trusted owner key, enroll its public certificate through MOK/shim as appropriate, and verify real Secure Boot + integrity lockdown. The CI-generated module-signing key is not a production identity. Never commit a private signing key or disable Secure Boot.
+4. Build **NVIDIA Open GPU Kernel Modules** for the exact kernel release, using the exact matching NVIDIA userspace driver version. Sign modules with a trusted owner key, verify `modinfo -F license nvidia` reports `Dual MIT/GPL`, signer and vermagic, and confirm nvidia-smi/Vulkan/NVDEC/suspend-resume. Do not install a proprietary kernel module or blindly blacklist the current fallback before the candidate has passed.
+5. Test the real Lenovo machine: AC and battery, sleep/resume, CPU/GPU thermals, Wi-Fi, external monitor, gaming 1% low and latency against pinned Fedora stock. Do not promise performance improvements without measurements.
+6. Only then publish signed, version-matched packages and document an atomic installation/rollback procedure. Keep the current booted Fedora deployment pinned. Each upstream update must repeat the gates.
 
-<div align="center">
-  <sub>Explore the code, read the docs, or open an issue.</sub><br />
-  <a href="https://github.com/YohakuSama/loonkit/issues">LoonKit Issues</a>
-  &nbsp; · &nbsp;
-  <a href="https://github.com/YohakuSama/stashkit/issues">StashKit Issues</a>
-  &nbsp; · &nbsp;
-  <a href="https://github.com/YohakuSama">@YohakuSama</a>
-</div>
+## Sources and licensing
+
+Exact provenance and blob hashes: [sources.lock.json](sources.lock.json).
+- [CachyOS Linux](https://github.com/CachyOS/linux/tree/d2e2a834539494377adfb9a0233624d9b6843946)
+- [CachyOS Fedora packaging](https://github.com/CachyOS/copr-linux-cachyos/tree/f90c822a6ded376ec33652298e1840d8518047dd)
+- [CachyOS kernel patches](https://github.com/CachyOS/kernel-patches)
+- [OGC Linux](https://github.com/OpenGamingCollective/linux/tree/609324245eb59f1b43e91dfaffe47297caf65e41)
+- [OGC packaging](https://github.com/OpenGamingCollective/kernel-packages)
+
+Kernel code/patches retain their upstream GPL-2.0 and other original notices. The copied Fedora packaging recipe retains the upstream project's GPL-3.0 license; integration scripts are GPL-3.0-or-later. See licenses/. No upstream endorsement is implied.
+
+## 中文状态
+
+本分支已经选定 CachyOS 7.3.7 为基础，加入 OGC 的 CPU 中断分组修复，配置 Zen 4、BORE 和签名强制校验。第一批只使用经过源文件哈希核对的改动；不把两套内核的大补丁叠加。GCC 用于首次构建，LLVM ThinLTO 保留为可选配置。此分支仍是实验候选，未完成 Secure Boot 实机签名启动、NVIDIA Open 和性能测试前，不应覆盖正在使用的 Fedora 内核。

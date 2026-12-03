@@ -1,0 +1,72 @@
+name: Yohaku kernel candidate
+on:
+  push:
+    branches: [kernel-integration]
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Compiler profile
+        type: choice
+        options: [gcc, thinlto]
+        default: gcc
+permissions:
+  contents: read
+concurrency:
+  group: kernel-integration-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Review exact snapshots and candidate patch
+        run: |
+          python3 prepare.py --topdir audit-gcc --profile gcc
+          python3 prepare.py --topdir audit-lto --profile thinlto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source-audit
+          path: |
+            audit-gcc/SOURCES/ogc-group-cpus.patch
+            audit-gcc/SPECS/kernel-yohaku.spec
+            audit-lto/SPECS/kernel-yohaku.spec
+            sources.lock.json
+  build:
+    needs: audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Free disk on disposable runner
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+      - name: Build Fedora 45 kernel RPMs
+        env:
+          PROFILE: ${{ inputs.profile || 'gcc' }}
+        run: |
+          set -o pipefail
+          docker run --rm -e PROFILE -v "$PWD:/work" -w /work fedora:45 bash -lc '
+            set -euo pipefail
+            dnf -y install git python3 rpm-build rpmdevtools dnf5-plugins cpio zstd findutils diffutils patch curl
+            bash build.sh "$PROFILE" /work/out
+          ' 2>&1 | tee build.log
+      - name: Upload experimental build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-candidate-${{ inputs.profile || 'gcc' }}
+          if-no-files-found: warn
+          path: |
+            build.log
+            out/RPMS/
+            out/SRPMS/
+            out/SHA256SUMS
+            out/verified-kernel.config
+            out/sources.lock.json
+          retention-days: 7
