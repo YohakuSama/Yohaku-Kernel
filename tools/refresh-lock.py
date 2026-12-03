@@ -26,6 +26,13 @@ def raw_file(repo, commit, path):
     with urllib.request.urlopen(url, timeout=60) as response:
         return response.read()
 
+def verify_directsync(tsc, sync):
+    """Fail closed if the reviewed direct TSC synchronization path changes."""
+    require(b'"directsync"' in tsc and b'tsc_allow_direct_sync = 1' in tsc,
+            "TSC directsync boot parameter missing; review upstream changes")
+    require(b'tsc_allow_direct_sync' in sync and b'write_tsc_adjustment' in sync,
+            "TSC direct synchronization implementation changed; review upstream changes")
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--kernel-tag", required=True)
@@ -46,6 +53,8 @@ def main():
     tags = remote_tags(lock["kernel"]["repository"])
     require(args.kernel_tag in tags, "Unknown kernel tag")
     commit = tags[args.kernel_tag]
+    verify_directsync(raw_file("CachyOS/linux", commit, "arch/x86/kernel/tsc.c"),
+                      raw_file("CachyOS/linux", commit, "arch/x86/kernel/tsc_sync.c"))
     new["kernel"].update(version=".".join(map(str, version[:3])), ref=args.kernel_tag, commit=commit)
     new["rpm_release"] = (lock.get("rpm_release", 1) + 1
                           if new["kernel"]["version"] == lock["kernel"]["version"] else 1)

@@ -86,6 +86,15 @@ def deployment():
 def installed_driver():
     return run("rpm", "-q", "--qf", "%{EPOCH}:%{VERSION}-%{RELEASE}", DRIVER, capture=True).strip()
 
+TSC_ARGS = {"clocksource=tsc", "tsc=directsync"}
+
+def verify_tsc_args(current, target):
+    """Preserve the machine-local workaround if it was explicitly enabled."""
+    if TSC_ARGS <= set(current):
+        require(TSC_ARGS <= set(target), "TSC workaround missing from pending deployment")
+        require(not any(arg.startswith("clocksource=") and arg != "clocksource=tsc"
+                        for arg in target), "Conflicting pending clocksource")
+
 def preflight():
     require(os.geteuid() == 0, "Run with sudo")
     require(Path("/run/ostree-booted").exists(), "Not an Atomic host")
@@ -98,6 +107,9 @@ def preflight():
     require(Path("/sys/module/module/parameters/sig_enforce").read_text().strip() == "Y", "Module signature enforcement required")
     require("[integrity]" in Path("/sys/kernel/security/lockdown").read_text(), "Integrity lockdown required")
     cmdline = Path("/proc/cmdline").read_text().split()
+    if "AMD Ryzen 9 7945HX" in Path("/proc/cpuinfo").read_text():
+        if not TSC_ARGS <= set(cmdline):
+            print("NOTE: 7945HX TSC workaround not enabled; see UPDATE.md for the optional machine-local fix.", flush=True)
     for name in ("rd.driver.blacklist", "modprobe.blacklist"):
         require(any(x.startswith(name + "=") and "nouveau" in x.split("=", 1)[1].split(",") for x in cmdline),
                 "Missing existing Nouveau blacklist")
@@ -238,6 +250,10 @@ def stage(bundle, initial):
     try:
         pending = json.loads(run("rpm-ostree", "status", "--json", capture=True))["deployments"][0]
         require(not pending.get("booted") and pending["checksum"] != initial["checksum"], "No new pending deployment")
+        current_args = Path("/proc/cmdline").read_text().split()
+        if TSC_ARGS <= set(current_args):
+            pending_args = run("rpm-ostree", "kargs", capture=True).split()
+            verify_tsc_args(current_args, pending_args)
         listing = run("rpm-ostree", "db", "list", pending["checksum"], capture=True)
         installed = {line.strip() for line in listing.splitlines()}
         require(expected <= installed, "Pending package list does not match verified bundle")

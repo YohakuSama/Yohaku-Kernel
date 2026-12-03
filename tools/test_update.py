@@ -18,6 +18,7 @@ def load(name, path):
 
 update = load("update", "yohaku-update.py")
 verify = load("verify", "verify-module-signature.py")
+refresh = load("refresh", "refresh-lock.py")
 
 class UpstreamTests(unittest.TestCase):
     def test_numeric_tag_order_and_peeled_commit(self):
@@ -30,6 +31,24 @@ class UpstreamTests(unittest.TestCase):
         with patch.object(upstream, "remote_tags", return_value={"cachyos-7.3.7-2":"b"*40}):
             with self.assertRaises(RuntimeError):
                 upstream.check(lock)
+
+class TSCTests(unittest.TestCase):
+    def test_directsync_source_gate(self):
+        source = b'if (!strcmp(str, "directsync")) tsc_allow_direct_sync = 1;'
+        sync = b'if (tsc_allow_direct_sync) write_tsc_adjustment(0);'
+        refresh.verify_directsync(source, sync)
+        with self.assertRaises(RuntimeError):
+            refresh.verify_directsync(b"", sync)
+        with self.assertRaises(RuntimeError):
+            refresh.verify_directsync(source, b"")
+    def test_preserve_opted_in_tsc_arguments(self):
+        current = ["quiet", "clocksource=tsc", "tsc=directsync"]
+        update.verify_tsc_args(current, current)
+        update.verify_tsc_args(["quiet"], ["quiet"])
+        with self.assertRaises(RuntimeError):
+            update.verify_tsc_args(current, ["quiet", "clocksource=tsc"])
+        with self.assertRaises(RuntimeError):
+            update.verify_tsc_args(current, current + ["clocksource=hpet"])
 
 class BundleTests(unittest.TestCase):
     def test_manifest_relocation_and_duplicates(self):

@@ -41,6 +41,22 @@ The updater checks the booted deployment, Secure Boot, module enforcement, Integ
 
 State and generated bundles are root-owned under /var/lib/yohaku-update. Temporary private key copies are deleted on exit; original keys and enrolled certificates are never replaced. Do not publish local keys or private signing material. The NVIDIA source build and Fedora runtime driver availability remain external dependencies.
 
+## AMD TSC workaround (Lenovo Ryzen 9 7945HX)
+
+The pinned CachyOS kernel already implements tsc=directsync, which attempts to synchronize TSC by direct MSR writes when IA32_TSC_ADJUST is unavailable. This is not a replacement for the clocksource stability watchdog. The previously tested machine-local workaround for TSC warp and fallback to HPET is:
+
+    sudo rpm-ostree kargs --append-if-missing=clocksource=tsc --append-if-missing=tsc=directsync
+
+Review current kernel arguments with rpm-ostree kargs first. If another clocksource or conflicting TSC parameter is set, resolve the conflict before applying. Reboot once when convenient, then verify:
+
+    cat /sys/devices/system/clocksource/clocksource0/current_clocksource
+    cat /sys/devices/system/clocksource/clocksource0/available_clocksource
+    sudo journalctl -k -b --no-pager | grep -Ei 'TSC|clocksource'
+
+Expect tsc without instability or HPET fallback. Repeat after suspend/resume. Do not use tsc=reliable or tsc=nowatchdog to hide instability. Do not apply the workaround globally to unrelated hardware. If it fails, use the prior pinned deployment; remove the two arguments with rpm-ostree kargs --delete-if-present=clocksource=tsc --delete-if-present=tsc=directsync.
+
+Future lock refreshes verify that the directsync source path is retained. The updater checks that a pending deployment preserves the workaround if it was enabled in the booted deployment. The workaround still needs validation on the current Yohaku/Fedora boot.
+
 ## 4. Reboot and validate
 
     uname -r

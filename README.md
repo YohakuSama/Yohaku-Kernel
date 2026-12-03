@@ -34,6 +34,10 @@ bash build.sh gcc ./out
 
 GitHub Actions is configured to audit both profiles, then compile the GCC candidate on a push; ThinLTO is a manual choice. Before downloading the kernel source, the disposable build environment is synchronized with Fedora repositories and the installed ZSTD CLI, library and development package must match and pass both compression round-trips. CI caches compiler objects (up to 3 GiB per cache, isolated by profile and source lock), including after failed non-cancelled builds. The first build starts cold; later cache hits may shorten compilation. Set `CCACHE_DIR` to an external writable directory for optional local caching. Source and configuration checks, full compilation, module signing, and RPM packaging remain mandatory. Artifacts include RPMs/SRPMs, checksums, config, build-environment package versions and logs. A source audit is not a compile or boot test. No release publication or automatic host upgrade is enabled.
 
+## AMD TSC synchronization
+
+The locked CachyOS 7.3.7 source already includes the directsync path. For the Lenovo Ryzen 9 7945HX TSC warp/HPET fallback issue, see the machine-local kernel arguments in [UPDATE.md](UPDATE.md). No global forced clocksource or disabled watchdog. Future source refreshes check the directsync path and the updater checks preservation of explicitly enabled arguments.
+
 ## Update tools and validation status
 
 See [UPDATE.md](UPDATE.md) for read-only upstream checks, reviewed source refresh, local signing, NVIDIA Open build, atomic staging and rollback. CI tests the updater separately; neither the CI build nor unit tests constitute an actual host upgrade test. The first 7.3.7 local deployment reached 5.4 GHz CPU boost and 138.81 W GPU draw with Secure Boot, module signature enforcement, Integrity lockdown, SELinux, and NVIDIA Open. Suspend/resume, long-run stability, comparisons with stock/upstreams and the new update path remain unvalidated. No automatic release or host installation is enabled.
