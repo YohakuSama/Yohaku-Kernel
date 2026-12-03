@@ -5,6 +5,7 @@ import argparse
 import difflib
 import hashlib
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -39,12 +40,23 @@ def replace_once(text, old, new):
 
 def make_spec(source, profile):
     spec = source.decode("utf-8")
-    check("%define _basekver 7.3\n" in spec and "%define _stablekver 7\n" in spec, "Version does not match locked source")
+    version = re.fullmatch(r"(\d+\.\d+)\.(\d+)", LOCK["kernel"]["version"])
+    check(version is not None, "Invalid locked kernel version")
+    base, stable = version.groups()
+    tag = re.fullmatch(r"cachyos-" + re.escape(LOCK["kernel"]["version"]) + r"-(\d+)", LOCK["kernel"]["ref"])
+    check(tag is not None, "Invalid locked stable tag")
+    for macro, value in (("_basekver", base), ("_stablekver", stable), ("_cachyos_release", tag[1])):
+        check(re.findall(r"^%define[ \t]+" + macro + r"[ \t]+(.+)$", spec, re.M) == [value],
+              "Spec version does not match lock: " + macro)
+    rpm_release = LOCK.get("rpm_release", 1)
+    check(type(rpm_release) is int and rpm_release > 0, "Invalid Yohaku RPM release")
     spec = replace_once(spec, "%define make_build make %{?_lto_args} %{?_smp_mflags}", "%define make_build make %{?_lto_args} %{?_yohaku_cc} %{?_smp_mflags}")
     spec = replace_once(spec, "%define _default_patch_fuzz 2", "%define _default_patch_fuzz 0")
     spec = replace_once(spec, "%define _build_lto 0", "%define _build_lto " + ("1" if profile == "thinlto" else "0"))
     spec = spec.replace("kernel-cachyos%{?_lto_args:-lto}", "kernel-yohaku%{?_lto_args:-lto}")
-    spec = replace_once(spec, "Release:        %{_cachyos_release}.cachyos2%{?_lto_args:.lto}%{?dist}", "Release:        1.yohaku%{?_lto_args:.lto}%{?dist}")
+    release_line = re.findall(r"^Release:[ \t]+%\{_cachyos_release\}\.cachyos\d+%\{\?_lto_args:\.lto\}%\{\?dist\}$", spec, re.M)
+    check(len(release_line) == 1, "Upstream RPM release format changed")
+    spec = replace_once(spec, release_line[0], "Release:        " + str(rpm_release) + ".yohaku%{?_lto_args:.lto}%{?dist}")
     spec = replace_once(spec, "Source0:        https://github.com/CachyOS/linux/archive/refs/tags/%{_tag}.tar.gz", "Source0:        linux-source.tar.gz")
     spec = replace_once(spec, "Source1:        https://raw.githubusercontent.com/CachyOS/linux-cachyos/master/linux-cachyos/config", "Source1:        cachyos.config")
     spec = replace_once(spec, "Patch0:         %{_patch_src}/sched/0001-bore-cachy.patch", "Patch0:         bore.patch\nPatch2:         ogc-group-cpus.patch")

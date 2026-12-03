@@ -1,6 +1,6 @@
 # Yohaku Kernel | Fedora Atomic Zen 4
 
-**0.1.0-dev — experimental candidate, NOT an installation-ready release.**
+**0.1.0-dev — experimental candidate. The initial GCC kernel has passed a local Kinoite boot and short hardware tests; the new updater is not yet host-validated.**
 
 Target: Fedora 45 Kinoite x86_64 on AMD Zen 4, including Ryzen 9 7945HX and NVIDIA RTX 4060 laptops. Main branch/profile is unchanged. No host configuration is modified by this repository.
 
@@ -32,9 +32,13 @@ dnf -y install git python3 rpm-build rpmdevtools dnf5-plugins cpio zstd findutil
 bash build.sh gcc ./out
 ```
 
-GitHub Actions is configured to audit both profiles, then compile the GCC candidate on a push; ThinLTO is a manual choice. Before downloading the kernel source, the disposable build environment is synchronized with Fedora repositories and the installed ZSTD CLI, library and development package must match and pass both compression round-trips. CI caches compiler objects (up to 3 GiB per cache, isolated by profile and source lock), including after failed non-cancelled builds. The first build starts cold; later cache hits may shorten compilation. Set `CCACHE_DIR` to an external writable directory for optional local caching. Source and configuration checks, full compilation, module signing, and RPM packaging remain mandatory. Artifacts include RPMs/SRPMs, checksums, config, build-environment package versions and logs. A source audit is not a compile or boot test. No release publication, installer or automatic host upgrade is enabled.
+GitHub Actions is configured to audit both profiles, then compile the GCC candidate on a push; ThinLTO is a manual choice. Before downloading the kernel source, the disposable build environment is synchronized with Fedora repositories and the installed ZSTD CLI, library and development package must match and pass both compression round-trips. CI caches compiler objects (up to 3 GiB per cache, isolated by profile and source lock), including after failed non-cancelled builds. The first build starts cold; later cache hits may shorten compilation. Set `CCACHE_DIR` to an external writable directory for optional local caching. Source and configuration checks, full compilation, module signing, and RPM packaging remain mandatory. Artifacts include RPMs/SRPMs, checksums, config, build-environment package versions and logs. A source audit is not a compile or boot test. No release publication or automatic host upgrade is enabled.
 
-## Release gates (not yet passed)
+## Update tools and validation status
+
+See [UPDATE.md](UPDATE.md) for read-only upstream checks, reviewed source refresh, local signing, NVIDIA Open build, atomic staging and rollback. CI tests the updater separately; neither the CI build nor unit tests constitute an actual host upgrade test. The first 7.3.7 local deployment reached 5.4 GHz CPU boost and 138.81 W GPU draw with Secure Boot, module signature enforcement, Integrity lockdown, SELinux, and NVIDIA Open. Suspend/resume, long-run stability, comparisons with stock/upstreams and the new update path remain unvalidated. No automatic release or host installation is enabled.
+
+## Release gates
 
 1. All selected patches apply with zero fuzz; full Fedora 45 RPM build passes.
 2. Compose the kernel and matching devel RPMs in a throwaway Kinoite deployment; test initramfs, OSTree/ComposeFS, LUKS, Btrfs, rollback and read-only /boot.
@@ -56,4 +60,4 @@ Kernel code/patches retain their upstream GPL-2.0 and other original notices. Th
 
 ## 中文状态
 
-本分支已经选定 CachyOS 7.3.7 为基础，加入 OGC 的 CPU 中断分组修复，配置 Zen 4、BORE 和签名强制校验。第一批只使用经过源文件哈希核对的改动；不把两套内核的大补丁叠加。GCC 用于首次构建，LLVM ThinLTO 保留为可选配置。此分支仍是实验候选，未完成 Secure Boot 实机签名启动、NVIDIA Open 和性能测试前，不应覆盖正在使用的 Fedora 内核。
+本分支已经选定 CachyOS 7.3.7 为基础，加入 OGC 的 CPU 中断分组修复，配置 Zen 4、BORE 和签名强制校验。第一批只使用经过源文件哈希核对的改动；不把两套内核的大补丁叠加。GCC 用于首次构建，LLVM ThinLTO 保留为可选配置。首次实机已完成 Secure Boot 签名启动、NVIDIA Open 加载和短时 CPU/GPU 测试。更新工具仍待实机升级与回退验证，不能将候选构建当作正式发布。保留已验证的 Fedora 与 Yohaku 回退部署。

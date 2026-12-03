@@ -2,6 +2,12 @@ name: Yohaku kernel candidate
 on:
   push:
     branches: [kernel-integration]
+    paths:
+      - 'prepare.py'
+      - 'build.sh'
+      - 'sources.lock.json'
+      - 'sources/**'
+      - '.github/workflows/kernel.yml'
   workflow_dispatch:
     inputs:
       profile:

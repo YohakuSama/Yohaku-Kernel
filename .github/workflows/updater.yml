@@ -1,0 +1,27 @@
+name: Yohaku update tools
+on:
+  push:
+    branches: [kernel-integration]
+    paths:
+      - 'tools/**'
+      - 'prepare.py'
+      - 'sources.lock.json'
+      - '.github/workflows/updater.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Syntax and unit tests
+        run: |
+          python3 -m py_compile tools/*.py
+          bash -n tools/update-container.sh
+          bash -n tools/install-updater.sh
+          python3 -m unittest discover -s tools -p 'test_*.py' -v
+          python3 prepare.py --topdir audit-gcc --profile gcc
+          python3 prepare.py --topdir audit-lto --profile thinlto
