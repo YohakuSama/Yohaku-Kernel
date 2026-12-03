@@ -40,6 +40,7 @@ def replace_once(text, old, new):
 def make_spec(source, profile):
     spec = source.decode("utf-8")
     check("%define _basekver 7.3\n" in spec and "%define _stablekver 7\n" in spec, "Version does not match locked source")
+    spec = replace_once(spec, "%define make_build make %{?_lto_args} %{?_smp_mflags}", "%define make_build make %{?_lto_args} %{?_yohaku_cc} %{?_smp_mflags}")
     spec = replace_once(spec, "%define _default_patch_fuzz 2", "%define _default_patch_fuzz 0")
     spec = replace_once(spec, "%define _build_lto 0", "%define _build_lto " + ("1" if profile == "thinlto" else "0"))
     spec = spec.replace("kernel-cachyos%{?_lto_args:-lto}", "kernel-yohaku%{?_lto_args:-lto}")
@@ -97,6 +98,8 @@ def fetch_archive(out, preimage):
             data = run("git", "show", f"{KERNEL}:{record['path']}", cwd=tree, capture=True)
             check(blob(data) == record["blob"], "Shared-file fingerprint mismatch: " + record["path"])
         run("git", "archive", "--format=tar.gz", f"--prefix=linux-{KERNEL}/", "-o", str(out), KERNEL, cwd=tree)
+        epoch = run("git", "show", "-s", "--format=%ct", KERNEL, cwd=tree, capture=True)
+        (out.parent.parent / "source-date-epoch").write_bytes(epoch)
 
 def main():
     p = argparse.ArgumentParser()

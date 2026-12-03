@@ -32,7 +32,7 @@ dnf -y install git python3 rpm-build rpmdevtools dnf5-plugins cpio zstd findutil
 bash build.sh gcc ./out
 ```
 
-GitHub Actions is configured to audit both profiles, then compile the GCC candidate on a push; ThinLTO is a manual choice. Artifacts include RPMs/SRPMs, checksums, config and logs. A source audit is not a compile or boot test. No release publication, installer or automatic host upgrade is enabled.
+GitHub Actions is configured to audit both profiles, then compile the GCC candidate on a push; ThinLTO is a manual choice. Before downloading the kernel source, the disposable build environment is synchronized with Fedora repositories and the installed ZSTD CLI, library and development package must match and pass both compression round-trips. CI caches compiler objects (up to 3 GiB per cache, isolated by profile and source lock), including after failed non-cancelled builds. The first build starts cold; later cache hits may shorten compilation. Set `CCACHE_DIR` to an external writable directory for optional local caching. Source and configuration checks, full compilation, module signing, and RPM packaging remain mandatory. Artifacts include RPMs/SRPMs, checksums, config, build-environment package versions and logs. A source audit is not a compile or boot test. No release publication, installer or automatic host upgrade is enabled.
 
 ## Release gates (not yet passed)
 
