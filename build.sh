@@ -182,6 +182,8 @@ fi
 KBUILD_BUILD_TIMESTAMP="$(date -u -d "@$(<"$top/source-date-epoch")" '+%Y-%m-%d %H:%M:%S UTC')"
 export KBUILD_BUILD_TIMESTAMP
 jobs="${YOHAKU_JOBS:-$(nproc)}"
+[[ "$jobs" =~ ^[1-9][0-9]*$ ]] && (( jobs <= $(nproc) )) || { echo "Invalid kernel build parallelism: $jobs" >&2; exit 1; }
+echo "Kernel build parallelism: $jobs"
 args=(--define "_topdir $top" --define "_smp_mflags -j$jobs")
 testdir=""
 cleanup() {

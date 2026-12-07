@@ -4,6 +4,7 @@ import sys
 import importlib.util
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("personal", Path(__file__).with_name("personal-pgo.py"))
@@ -43,3 +44,17 @@ class PersonalWorkflowTests(unittest.TestCase):
             self.assertIn("compiler first error", log.read_text())
             with self.assertRaises(FileExistsError):
                 personal.run_logged([sys.executable, "-c", "print('overwrite')"], log)
+
+    def test_parallelism_applies_to_fresh_and_resumed_builds(self):
+        for resume in (False, True):
+            with patch.object(personal, "run") as run:
+                personal.image_run("sha256:fixture", "bash", "build.sh",
+                                   mirror=Path("/tmp/mirror"), resume=resume, jobs=12)
+                argv = run.call_args.args
+                self.assertIn("YOHAKU_JOBS=12", argv)
+                self.assertEqual("YOHAKU_RESUME_BUILD=1" in argv, resume)
+                self.assertNotIn("YOHAKU_JOBS=4", argv)
+        with patch.object(personal, "run") as run:
+            personal.image_run("sha256:fixture", "bash", "build.sh",
+                               mirror=Path("/tmp/mirror"), resume=True, jobs=8)
+            self.assertIn("YOHAKU_JOBS=8", run.call_args.args)

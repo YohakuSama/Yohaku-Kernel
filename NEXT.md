@@ -108,7 +108,7 @@ podman run --rm --network=none \
 
 ### 从失败的内核 RPM 编译继续
 
-在原镜像、原训练数据与已经执行过 `%prep` 的构建目录均保留时，显式执行 `python3 tools/personal-pgo.py --configure-nvidia-testing --suspend --resume-build`。脚本对照重新生成的 spec、锁定源码清单、私有配置输入、已准备的内核配置和编译器版本，验证通过才使用 RPM 正常 `-ba --noprep` 续编译；不会跳过打包与验收，也不会删除失败目录。续编译限定四个并发任务。每次保存独立的 `<profile>-build-<timestamp>.log`。存在 RPM 或完整性清单时拒绝续编译，以免覆盖既有成果。若真实编译错误仍存在，应根据日志首个错误修复，不重复盲目尝试。
+在原镜像、原训练数据与已经执行过 `%prep` 的构建目录均保留时，显式执行 `python3 tools/personal-pgo.py --configure-nvidia-testing --suspend --resume-build`。脚本对照重新生成的 spec、锁定源码清单、私有配置输入、已准备的内核配置和编译器版本，验证通过才使用 RPM 正常 `-ba --noprep` 续编译；不会跳过打包与验收，也不会删除失败目录。续编译与新编译默认均使用12个并发任务，可通过 `--jobs N` 调整；并发设置不改变优化配置、RPM 版本或训练数据。每次保存独立的 `<profile>-build-<timestamp>.log`。存在 RPM 或完整性清单时拒绝续编译，以免覆盖既有成果。若真实编译错误仍存在，应根据日志首个错误修复，不重复盲目尝试。
 
 ### 修正 Propeller 训练版本名
 

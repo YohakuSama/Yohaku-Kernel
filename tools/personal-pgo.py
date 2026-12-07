@@ -156,12 +156,12 @@ def run_logged(command, log):
     require(status == 0, f"Kernel build failed; complete compiler output: {log}")
 
 
-def image_run(image, *args, mirror=None, resume=False, log=None):
+def image_run(image, *args, mirror=None, resume=False, log=None, jobs=12):
     mounts = ["-v", str(ROOT) + ":/work:Z", "-w", "/work"]
     if mirror:
         mounts += ["-v", str(mirror) + ":/mirror:ro,Z",
                    "-e", "YOHAKU_GIT_MIRROR=/mirror", "-e", "YOHAKU_SKIP_DISTRO_SYNC=1",
-                   "-e", "YOHAKU_SKIP_BUILDDEP=1", "-e", "YOHAKU_JOBS=4" if resume else "YOHAKU_JOBS=12"]
+                   "-e", "YOHAKU_SKIP_BUILDDEP=1", "-e", f"YOHAKU_JOBS={jobs}"]
         if resume:
             mounts += ["-e", "YOHAKU_RESUME_BUILD=1"]
     command = ["podman", "run", "--rm", "--network=none", *mounts, image, *args]
@@ -177,7 +177,7 @@ def toolchain(image):
                capture=True).splitlines()
 
 
-def build(state, image, mirror, profile, inputs, resume=False):
+def build(state, image, mirror, profile, inputs, resume=False, jobs=12):
     target = state / profile
     resuming = False
     # Reuse the user's earlier AutoFDO training build only when all checks,
@@ -211,7 +211,8 @@ def build(state, image, mirror, profile, inputs, resume=False):
     # Store each attempt outside the output tree so it remains empty on a new build.
     import time
     log = state / f"{profile}-build-{time.time_ns()}.log"
-    image_run(image, "bash", "build.sh", *arguments, mirror=mirror, resume=resuming, log=log)
+    print(f"Kernel build: {jobs} parallel jobs (resume={resuming}); log: {log}", flush=True)
+    image_run(image, "bash", "build.sh", *arguments, mirror=mirror, resume=resuming, log=log, jobs=jobs)
     verify_build(target, profile, inputs)
     require(versions <= set((target / "build-environment.txt").read_text().splitlines()), "Build toolchain changed")
     return target
@@ -315,10 +316,12 @@ def main():
     ap.add_argument("--configure-nvidia-testing", action="store_true",
                     help="Explicitly allow a scoped NVIDIA-only testing source")
     ap.add_argument("--training-seconds", type=int, default=180)
+    ap.add_argument("--jobs", type=int, default=12, help="Kernel build parallelism for both fresh and resumed builds (default: 12)")
     ap.add_argument("--suspend", action="store_true", help="Include real sleep/wake in final acceptance")
     ap.add_argument("--resume-build", action="store_true",
                     help="Explicitly resume an incomplete prepared RPM tree after checking frozen inputs")
     args = ap.parse_args()
+    require(1 <= args.jobs <= min(32, os.cpu_count() or 1), "Kernel build jobs must be between 1 and available logical CPUs (max 32)")
     require(os.geteuid() != 0, "Run as the desktop user, not sudo")
     require(args.training_seconds >= 120, "Use at least 120 seconds of mixed load per training stage")
     require("AMD Ryzen 9 7945HX" in Path("/proc/cpuinfo").read_text() and
@@ -354,7 +357,7 @@ def main():
         image = ensure_image(state, "builder", TOOLS / "pgo-builder.Containerfile", builder=True)
         converter = ensure_image(state, "converter", TOOLS / "pgo-converter.Containerfile")
         mirror = ensure_mirror(state)
-        train = build(state, image, mirror, PROFILES[0], {}, resume=args.resume_build)
+        train = build(state, image, mirror, PROFILES[0], {}, resume=args.resume_build, jobs=args.jobs)
         if step == "start":
             stage(state, train, current, args.configure_nvidia_testing)
             return
@@ -362,7 +365,7 @@ def main():
             raw = record(state, train, "afdo", args.training_seconds)
             convert(state, train, raw, [afdo], converter, "convert-afdo",
                     "--train-dir", inside(train), "--perf-data", inside(raw), "--output", inside(afdo))
-            prop_train = build(state, image, mirror, PROFILES[1], {"yohaku.afdo": afdo}, resume=args.resume_build)
+            prop_train = build(state, image, mirror, PROFILES[1], {"yohaku.afdo": afdo}, resume=args.resume_build, jobs=args.jobs)
             stage(state, prop_train, current, args.configure_nvidia_testing)
             return
         prop_train = state / PROFILES[1]
@@ -373,7 +376,7 @@ def main():
         convert(state, prop_train, raw, [cc, ld], converter, "convert-propeller",
                 "--train-dir", inside(prop_train), "--perf-data", inside(raw),
                 "--output-prefix", inside(state / "yohaku"))
-        final = build(state, image, mirror, PROFILES[2], final_inputs, resume=args.resume_build)
+        final = build(state, image, mirror, PROFILES[2], final_inputs, resume=args.resume_build, jobs=args.jobs)
         stage(state, final, current, args.configure_nvidia_testing)
 
 
