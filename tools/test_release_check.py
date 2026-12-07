@@ -21,6 +21,13 @@ class AcceptanceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "vmlinuz"):
                 check.package_check(kver)
 
+    def test_bluetooth_controller_requires_power_and_active_service(self):
+        with patch.object(check, "command", side_effect=["Controller example\n\tPowered: yes\n", "active"]):
+            self.assertEqual(check.bluetooth()["service"], "active")
+        with patch.object(check, "command", side_effect=["Controller example\n\tPowered: no\n", "active"]):
+            with self.assertRaisesRegex(RuntimeError, "Enable Bluetooth"):
+                check.bluetooth()
+
     def test_call_trace_retains_context_and_fails(self):
         with patch.object(check, "command", side_effect=["", "WARNING: test driver\nCall Trace:\n driver_function+0x1/0x2"]):
             with self.assertRaisesRegex(RuntimeError, "driver_function"):

@@ -180,6 +180,15 @@ def network():
     return result
 
 
+def bluetooth():
+    result = {"controller": command("bluetoothctl", "show"),
+              "service": command("systemctl", "is-active", "bluetooth")}
+    verify(result["service"] == "active" and
+           re.search(r"^\s*Powered: yes\s*$", result["controller"], re.M),
+           "Enable Bluetooth and verify the controller is powered")
+    return result
+
+
 def power():
     ac = []
     for supply in Path("/sys/class/power_supply").glob("*"):
@@ -219,7 +228,8 @@ def suspend_resume():
            "No verified deep sleep/resume evidence")
     verify(input("Are the screen, input devices and desktop responding normally? [y/N] ").lower() == "y",
            "Desktop recovery not confirmed")
-    return {"seconds_asleep": round(slept, 2), "gpu": gpu(), "network": network(), "power": power()}
+    return {"seconds_asleep": round(slept, 2), "gpu": gpu(), "network": network(),
+            "bluetooth": bluetooth(), "power": power()}
 
 
 def journal():
@@ -275,6 +285,7 @@ def main():
     check("memory_zram", memory)
     check("storage_luks_btrfs_nvme", storage)
     check("wifi_bbr3", network)
+    check("bluetooth_controller", bluetooth)
     check("ac_thermal_clock", power)
     # Do not run long load or sleep if static integrity checks already failed.
     if all(item["status"] == "PASS" for item in checks.values()):

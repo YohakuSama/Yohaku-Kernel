@@ -653,9 +653,26 @@ def stage_args(old, files, drivers, needs_perf=False, cache_only=False):
     return args
 
 
+def check_boot_space(boot=Path("/boot")):
+    # Keep room for a new kernel/initramfs plus bootloader transaction overhead.
+    # This is a conservative estimate, not the exact finalization requirement.
+    mib = 1024 * 1024
+    existing = [sum(p.stat().st_size for p in directory.rglob("*")
+                    if p.is_file() and not p.is_symlink())
+                for directory in (boot / "ostree").glob("*") if directory.is_dir()]
+    required = max(512 * mib, max(existing, default=0) + 128 * mib)
+    free = shutil.disk_usage(boot).free
+    require(free >= required,
+            f"Insufficient boot space: {boot} has {free // mib} MiB available; "
+            f"need an estimated {required // mib} MiB. Remove obsolete pinned deployments manually.")
+    print(f"PASS: boot space {free // mib} MiB available, estimated requirement {required // mib} MiB",
+          flush=True)
+
+
 def stage(bundle, initial, cache_only=False):
     info, files, expected = load_bundle(bundle)
     require(deployment()["checksum"] == initial["checksum"] == info["origin"], "Booted deployment changed")
+    check_boot_space()
     include_legion = bool(info.get("legion"))
     old, drivers = plan_requests(initial, info["driver"], installed_driver(), include_legion=include_legion)
     require(info["kernel"] != run("uname", "-r", capture=True).strip(), "Already running this kernel")
@@ -667,7 +684,12 @@ def stage(bundle, initial, cache_only=False):
     print("Checking the exact rpm-ostree transaction before staging.", flush=True)
     run(*args, "--dry-run")
     require(deployment()["checksum"] == initial["checksum"], "Deployment changed during dry run")
-    run("ostree", "admin", "pin", "0")
+    check_boot_space()
+    running = run("uname", "-r", capture=True).strip()
+    # Keep the pre-training fallback, but do not pin every intermediate or
+    # normal update. OSTree retains the previous deployment as rollback.
+    if ".train." in info["kernel"] and ".train." not in running:
+        run("ostree", "admin", "pin", "0")
     print("Staging one transaction; no reboot will be performed.", flush=True)
     run(*args)
     try:

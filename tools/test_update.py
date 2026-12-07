@@ -279,6 +279,20 @@ class BundleTests(unittest.TestCase):
             self.assertIn("LICENSE", names)
             self.assertNotIn("kernel_module/legion-laptop.ko", names)
 
+    def test_boot_space_guard(self):
+        mib = 1024 * 1024
+        with tempfile.TemporaryDirectory() as tmp:
+            boot = Path(tmp)
+            payload = boot / "ostree" / "fedora-example"
+            payload.mkdir(parents=True)
+            with (payload / "initramfs.img").open("wb") as f:
+                f.truncate(450 * mib)
+            with patch.object(update.shutil, "disk_usage", return_value=MagicMock(free=550 * mib)):
+                with self.assertRaisesRegex(RuntimeError, "Insufficient boot space"):
+                    update.check_boot_space(boot)
+            with patch.object(update.shutil, "disk_usage", return_value=MagicMock(free=1100 * mib)):
+                update.check_boot_space(boot)
+
     def test_cache_only_stage_arguments(self):
         args = update.stage_args(["old-kernel", "old-kmod"], ["/bundle/new.rpm"], [], cache_only=True)
         self.assertEqual(args, ["rpm-ostree", "install", "--cache-only", "--uninstall",
