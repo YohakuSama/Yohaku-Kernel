@@ -154,8 +154,31 @@ def storage():
     crypt = next(row[0] for row in rows if len(row) == 2 and row[1] == "crypt")
     mapping = read(f"/sys/class/block/{crypt}/dm/name")
     status = command("sudo", "cryptsetup", "status", mapping)
-    return {"filesystem": filesystem, "schedulers": schedulers,
-            "cryptsetup_flags": [line.strip() for line in status.splitlines() if "flags:" in line.lower()]}
+    flags = [line.strip() for line in status.splitlines() if "flags:" in line.lower()]
+    verify(all(flag in " ".join(flags).split() for flag in
+               ("no_read_workqueue", "no_write_workqueue")),
+           "Expected both dm-crypt workqueue bypass flags: " + str(flags))
+    return {"filesystem": filesystem, "schedulers": schedulers, "cryptsetup_flags": flags}
+
+
+def storage_policy():
+    # Do not expose crypttab key fields or arbitrary mount options.
+    result = storage()
+    source = command("findmnt", "-n", "-o", "SOURCE", "-T", Path.home()).split("[", 1)[0]
+    rows = [line.split() for line in command("lsblk", "-s", "-n", "-r", "-o",
+                                             "KNAME,TYPE", source).splitlines()]
+    crypt = next(row[0] for row in rows if len(row) == 2 and row[1] == "crypt")
+    mapping = read(f"/sys/class/block/{crypt}/dm/name")
+    options = ""
+    if Path("/etc/crypttab").is_file():
+        options = command("sudo", "awk", "-v", "name=" + mapping,
+                          '$1 == name {print $4}', "/etc/crypttab")
+    result["host_crypttab_explicit_bypass"] = {
+        flag: flag in options.replace("\n", ",").split(",")
+        for flag in ("no-read-workqueue", "no-write-workqueue")}
+    # This does not establish that the boot initramfs carries these options.
+    result["initramfs_options_verified"] = False
+    return result
 
 
 def memory():
@@ -171,6 +194,19 @@ def memory():
     return result
 
 
+def memory_policy():
+    result = memory()
+    result["workingset_protection"] = read("/proc/sys/vm/workingset_protection")
+    result["clean_low_ratio"] = read("/proc/sys/vm/clean_low_ratio")
+    result["psi"] = read("/proc/pressure/memory")
+    result["memory_available"] = [line for line in read("/proc/meminfo").splitlines()
+                                  if line.startswith(("MemAvailable:", "SwapFree:"))]
+    result["reclaim_counters"] = [line for line in read("/proc/vmstat").splitlines()
+                                  if line.startswith(("oom_kill ", "pgscan_", "pgsteal_", "pswpin ", "pswpout "))]
+    result["scope"] = "snapshot only; no memory pressure A/B claim"
+    return result
+
+
 def network():
     devices = command("nmcli", "-t", "-f", "TYPE,STATE", "device", "status")
     verify(any(line == "wifi:connected" for line in devices.splitlines()), "Connect Wi-Fi for the network acceptance check")
@@ -178,6 +214,29 @@ def network():
               "qdisc": read("/proc/sys/net/core/default_qdisc")}
     verify(result["tcp_congestion"] == "bbr3", result)
     return result
+
+
+def network_data():
+    # Test the user's existing network/proxy path; do not modify DNS or routing.
+    host = "fedoraproject.org"
+    addresses = command("getent", "ahostsv4", host, timeout=20)
+    verify(bool(addresses), "IPv4 resolver returned no addresses")
+    response = command("curl", "--ipv4", "--fail", "--silent", "--show-error",
+                       "--connect-timeout", "8", "--max-time", "20",
+                       "--output", "/dev/null", "--write-out",
+                       "%{http_code} %{remote_ip} %{size_download}",
+                       "https://" + host + "/", timeout=25).split()
+    verify(len(response) == 3 and response[0].startswith(("2", "3"))
+           and int(response[2]) > 0, "HTTPS transfer did not return data: " + str(response))
+    route = json.loads(command("ip", "-j", "-4", "route", "get", response[1]))
+    verify(bool(route) and bool(route[0].get("dev")), "No route to HTTPS peer")
+    links = json.loads(command("ip", "-j", "-d", "link", "show"))
+    tunnels = [link["ifname"] for link in links
+               if link.get("linkinfo", {}).get("info_kind") in ("tun", "wireguard", "tap")]
+    return {"host": host, "http_status": response[0], "bytes": int(response[2]),
+            "route_device": route[0]["dev"], "tunnel_devices": tunnels,
+            "route_uses_tunnel": route[0]["dev"] in tunnels,
+            "scope": "one IPv4 resolver/HTTPS probe; route lookup is not packet capture"}
 
 
 def bluetooth():
@@ -207,6 +266,46 @@ def power():
     return {"profile": profile, "epp": epp, "scaling_driver": scaling, "telemetry": sensors}
 
 
+def mains_online():
+    values = [bench.read_text_opt(supply / "online")
+              for supply in Path("/sys/class/power_supply").glob("*")
+              if bench.read_text_opt(supply / "type") == "Mains"]
+    verify(bool(values) and all(v in ("0", "1") for v in values), "No readable AC power supply")
+    return "1" in values
+
+
+def battery_transition():
+    verify(mains_online(), "Start the battery transition with AC connected")
+    input("Disconnect AC power, then press Enter. ")
+    try:
+        verify(not mains_online(), "AC is still connected")
+        batteries = [{"name": supply.name, "status": bench.read_text_opt(supply / "status"),
+                      "capacity": bench.read_text_opt(supply / "capacity")}
+                     for supply in Path("/sys/class/power_supply").glob("*")
+                     if bench.read_text_opt(supply / "type") == "Battery"]
+        verify(any(b["status"] == "Discharging" for b in batteries), "Battery discharge not observed")
+        result = {"batteries": batteries,
+                  "platform_profile": read("/sys/firmware/acpi/platform_profile"),
+                  "epp": read("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"),
+                  "scaling_driver": read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver"),
+                  "clocksource": read("/sys/devices/system/clocksource/clocksource0/current_clocksource")}
+        verify(result["scaling_driver"].startswith("amd-pstate")
+               and result["clocksource"] == "tsc", result)
+    finally:
+        input("Reconnect AC power, then press Enter. ")
+    verify(mains_online(), "AC power was not restored")
+    result["ac_restored"] = True
+    return result
+
+
+def deployment_identity():
+    ds = json.loads(command("rpm-ostree", "status", "--json"))["deployments"]
+    verify(ds and ds[0].get("booted") and not ds[0].get("staged"),
+           "Resolve pending deployments before acceptance")
+    d = ds[0]
+    return {key: d.get(key) for key in ("checksum", "serial", "osname")}
+
+
 def topology():
     result = bench.discover_topology()
     verify(len(result["allowed_cpus"]) == 32 and len(result["l3_groups"]) == 2
@@ -233,15 +332,18 @@ def suspend_resume():
 
 
 def journal():
-    lines = command("sudo", "journalctl", "-k", "-b", "--no-pager", "-o", "cat", "-p", "err").splitlines()
-    all_lines = command("sudo", "journalctl", "-k", "-b", "--no-pager", "-o", "cat").splitlines()
+    lines = command("sudo", "journalctl", "-k", "-b", "--no-pager", "-o", "short-monotonic", "-p", "err").splitlines()
+    all_lines = command("sudo", "journalctl", "-k", "-b", "--no-pager", "-o", "short-monotonic").splitlines()
     critical = [i for i, line in enumerate(all_lines) if re.search(
-        r"kernel panic|BUG:|Oops:|Call Trace|soft lockup|hard lockup|NVRM: Xid|GPU has fallen off|I/O error|"
-        r"Hardware Error|machine check|BTRFS.*(?:error|corrupt)|RCU.*stall", line, re.I)]
+        r"kernel panic|\bBUG:|\bOops:|Call Trace:|WARNING:.*\bat\s|"
+        r"soft lockup|hard lockup|NVRM: Xid|GPU has fallen off|I/O error|"
+        r"Hardware Error|machine check|BTRFS.*(?:error|corrupt)|RCU.*stall|"
+        r"Flip event timeout|nv_flip == NULL", line, re.I)]
     if critical:
         context = sorted({j for i in critical
-                          for j in range(max(0, i - 20), min(len(all_lines), i + 41))})
-        raise RuntimeError("\n".join(f"{j + 1}: {all_lines[j]}" for j in context))
+                          for j in range(max(0, i - 30), min(len(all_lines), i + 41))})
+        raise RuntimeError("\n".join(f"{j + 1}: {all_lines[j]}" for j in context)
+                           + "\nOther kernel errors (including any repeated above):\n" + "\n".join(lines))
     # Other kernel errors need human review; do not silently relabel them as pass.
     failed = command("systemctl", "--failed", "--no-legend", "--plain")
     return {"other_kernel_errors": lines, "failed_system_units": [
@@ -253,16 +355,21 @@ def main():
     ap.add_argument("--expected", required=True)
     ap.add_argument("--candidate", required=True, type=Path)
     ap.add_argument("--output", required=True, type=Path)
-    ap.add_argument("--suspend", action="store_true")
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--suspend", action="store_true", help="Complete workload and physical sleep acceptance")
+    mode.add_argument("--supplemental", action="store_true", help="Targeted additional checks without repeating workload/sleep")
     args = ap.parse_args()
     if os.geteuid() == 0:
         ap.error("Run as desktop user; only individual verification commands use sudo")
-    if not args.suspend:
-        ap.error("Full acceptance requires explicit --suspend")
+    if args.supplemental and (args.output.name == "acceptance.json" or args.output.exists()
+                             or args.output.with_suffix(".md").exists()):
+        ap.error("Use a new separate supplemental report path; preserve earlier acceptance evidence")
     if platform.release() != args.expected or not re.fullmatch(r"\d+\.\d+\.\d+-\d+\.yohaku\.(?:pgo|lto\.propeller\.pgo[0-9a-f]{16})\.fc45\.x86_64", args.expected):
         ap.error("Boot the exact final AutoFDO + Propeller kernel before acceptance")
     command("sudo", "-v")
-    report = {"kernel": platform.release(), "scope": "personal functional acceptance; no game or comparative performance claim",
+    report = {"kernel": platform.release(), "deployment": deployment_identity(),
+              "scope": ("supplemental checks only; prior acceptance remains unchanged" if args.supplemental else
+                        "personal functional acceptance; no game or comparative performance claim"),
               "checks": {}, "benchmark": None}
     checks = report["checks"]
 
@@ -275,52 +382,63 @@ def main():
             checks[name] = {"status": "FAIL", "detail": str(exc)}
             print("FAIL:", name, exc, flush=True)
 
-    check("kernel_config", lambda: kernel_config(args.expected, args.candidate))
-    check("rpm_integrity", lambda: package_check(args.expected))
-    check("secure_boot_selinux", secure_boot)
-    check("efi_signature", lambda: efi_signature(args.expected))
-    check("external_module_signatures", lambda: modules(args.expected))
-    check("cpu_dual_llc", topology)
-    check("gpu", gpu)
-    check("memory_zram", memory)
-    check("storage_luks_btrfs_nvme", storage)
-    check("wifi_bbr3", network)
-    check("bluetooth_controller", bluetooth)
-    check("ac_thermal_clock", power)
-    # Do not run long load or sleep if static integrity checks already failed.
-    if all(item["status"] == "PASS" for item in checks.values()):
-        bench_out = args.output.with_name("benchmark.json")
+    if args.supplemental:
+        check("kernel_config", lambda: kernel_config(args.expected, args.candidate))
+        check("memory_policy", memory_policy)
+        check("storage_policy", storage_policy)
+        check("network_data", network_data)
+        check("bluetooth_controller", bluetooth)
+        check("battery_transition", battery_transition)
+    else:
+        check("kernel_config", lambda: kernel_config(args.expected, args.candidate))
+        check("rpm_integrity", lambda: package_check(args.expected))
+        check("secure_boot_selinux", secure_boot)
+        check("efi_signature", lambda: efi_signature(args.expected))
+        check("external_module_signatures", lambda: modules(args.expected))
+        check("cpu_dual_llc", topology)
+        check("gpu", gpu)
+        check("memory_zram", memory)
+        check("storage_luks_btrfs_nvme", storage)
+        check("wifi_bbr3", network)
+        check("bluetooth_controller", bluetooth)
+        check("ac_thermal_clock", power)
+        # Do not run long load or sleep if static integrity checks already failed.
+        if all(item["status"] == "PASS" for item in checks.values()):
+            bench_out = args.output.with_name("benchmark.json")
 
-        def workload():
-            subprocess.run(["python3", str(TOOLS / "benchmark-suite.py"), "--repeats", "5",
-                            "--training-seconds", "120", "--io-dir", str(Path.home()), "--output", str(bench_out)],
-                           check=True, timeout=1800)
-            result = json.loads(bench_out.read_text())
-            verify(result["system"]["kernel"] == args.expected, "Benchmark kernel mismatch")
-            gpu_result = result["gpu_egl_gles3_2560x1600"]
-            verify("NVIDIA" in (gpu_result["renderer"] or "") and not gpu_result["errors"]
-                   and gpu_result["cpu_16t_contended_p99_ms"], "GPU benchmark did not complete")
-            verify(result["storage_luks_btrfs_nvme"]["direct_read_128m_mib_s"] is not None
-                   and not result["storage_luks_btrfs_nvme"]["direct_read_errors"], "Direct storage read unsupported")
-            report["benchmark"] = result
-            return str(bench_out)
+            def workload():
+                subprocess.run(["python3", str(TOOLS / "benchmark-suite.py"), "--repeats", "5",
+                                "--training-seconds", "120", "--io-dir", str(Path.home()), "--output", str(bench_out)],
+                               check=True, timeout=1800)
+                result = json.loads(bench_out.read_text())
+                verify(result["system"]["kernel"] == args.expected, "Benchmark kernel mismatch")
+                gpu_result = result["gpu_egl_gles3_2560x1600"]
+                verify("NVIDIA" in (gpu_result["renderer"] or "") and not gpu_result["errors"]
+                       and gpu_result["cpu_16t_contended_p99_ms"], "GPU benchmark did not complete")
+                verify(result["storage_luks_btrfs_nvme"]["direct_read_128m_mib_s"] is not None
+                       and not result["storage_luks_btrfs_nvme"]["direct_read_errors"], "Direct storage read unsupported")
+                report["benchmark"] = result
+                return str(bench_out)
 
-        check("mixed_load", workload)
-        if checks["mixed_load"]["status"] == "PASS":
-            check("deep_sleep_resume", suspend_resume)
+            check("mixed_load", workload)
+            if checks["mixed_load"]["status"] == "PASS":
+                check("deep_sleep_resume", suspend_resume)
     check("kernel_journal", journal)
-    required = {"mixed_load", "deep_sleep_resume"}
+    required = ({"memory_policy", "storage_policy", "network_data", "bluetooth_controller", "battery_transition"}
+                if args.supplemental else {"mixed_load", "deep_sleep_resume"})
     passed = required <= checks.keys() and all(item["status"] == "PASS" for item in checks.values())
     review = checks.get("kernel_journal", {}).get("detail", {})
     needs_review = isinstance(review, dict) and bool(review.get("other_kernel_errors") or review.get("failed_system_units"))
     report["status"] = "REVIEW" if passed and needs_review else ("PASS" if passed else "FAIL")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-    md = ["# Yohaku personal kernel acceptance", "", "Kernel: " + args.expected,
+    md = ["# Yohaku supplemental checks" if args.supplemental else "# Yohaku personal kernel acceptance",
+          "", "Kernel: " + args.expected,
           "Result: " + report["status"], "", "| Check | Status |", "|---|---|"]
     md += [f"| {name} | {result['status']} |" for name, result in checks.items()]
     md += ["", "Raw evidence: " + args.output.name, "",
-           "Synthetic workload only; no comparison against GCC or actual game FPS."]
+           ("Supplemental checks only; original acceptance remains unchanged." if args.supplemental else
+            "Synthetic workload only; no comparison against GCC or actual game FPS.")]
     args.output.with_suffix(".md").write_text("\n".join(md) + "\n")
     print("Acceptance:", report["status"], args.output)
     raise SystemExit(0 if report["status"] == "PASS" else 1)

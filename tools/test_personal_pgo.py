@@ -13,6 +13,15 @@ spec.loader.exec_module(personal)
 
 
 class PersonalWorkflowTests(unittest.TestCase):
+    def test_acceptance_cache_matches_exact_deployment(self):
+        current = {"checksum": "same", "serial": 0, "osname": "fedora"}
+        release = "7.3.8-2.yohaku.pgo.fc45.x86_64"
+        report = {"status": "PASS", "kernel": release, "deployment": dict(current)}
+        self.assertTrue(personal.acceptance_matches(report, current, release))
+        self.assertFalse(personal.acceptance_matches(report, {**current, "serial": 1}, release))
+        self.assertFalse(personal.acceptance_matches({"status": "PASS"}, current, release))
+        self.assertFalse(personal.acceptance_matches({**report, "status": "FAIL"}, current, release))
+
     def test_boot_phase_routing(self):
         self.assertEqual(personal.step_for("7.3.8-1.yohaku.fc45.x86_64"), "start")
         self.assertEqual(personal.step_for("7.3.8-2.yohaku.lto.afdo.train.fc45.x86_64"), "afdo")

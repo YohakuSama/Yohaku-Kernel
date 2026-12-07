@@ -119,3 +119,14 @@ Linux UTS_RELEASE 上限为 64 字节。旧 `7.3.8-2.yohaku.lto.propeller.train.
 个人工作流每30秒显示构建阶段、已用时间、日志最近活动和已发现的目标数量。若本地仍保留同源码锁、相近内核配置的成功构建树，则按 Kbuild 对象覆盖率估算当前编译子阶段进度及剩余时间；此值不包含链接、RPM 打包或部署时间，旧对象也存在重新编译的情况。缺少参照时只显示实测计数，不伪造百分比。另一个终端执行 `python3 tools/build_progress.py --root "$PWD"` 即可查看现有构建日志，不会修改构建状态。Ctrl+C 只停止监控。
 
 最终版本缩短仅适用于未来新构建，不改写现有已签名内核、构建记录或验收报告，不自动重新编译。保留原 RPM 包族及全部优化配置。旧版本命名仍可识别、验收和回滚；短版本的验收另核对运行内核 ELF Build ID。
+
+### 独立补测（不重复 PGO 训练、混合负载或睡眠验收）
+
+在已经完成完整验收的最终内核上，使用已验证候选目录：
+
+```bash
+python3 tools/release-check.py --expected "$(uname -r)" \\
+  --candidate /path/to/final-candidate --output /path/to/new/supplemental.json --supplemental
+```
+
+独立报告包含内存回收策略与 PSI 快照、LUKS 当前生效标志与宿主 crypttab 选项、一次实际 IPv4 解析和 HTTPS 数据传输及路由设备、蓝牙控制器、实际电池放电及恢复 AC，以及完整内核异常检查。按提示拔下并接回电源；不修改任何电源模式。快照不代表内存压力 A/B 验证，路由查询不代表全量 TUN 流量测试，crypttab 选项存在不代表 initramfs 已同步。原 `acceptance.json` 不覆盖、不自动晋升为 PASS。完整验收缓存仅复用相同内核及相同 OSTree 部署身份的 PASS，避免驱动或启动部署变更后误用历史结果。

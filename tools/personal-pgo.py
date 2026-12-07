@@ -252,6 +252,13 @@ def booted():
     return deployments[0]
 
 
+def acceptance_matches(report, current, release):
+    identity = {key: current.get(key) for key in ("checksum", "serial", "osname")}
+    return (all(value is not None for value in identity.values())
+            and report.get("status") == "PASS" and report.get("kernel") == release
+            and report.get("deployment") == identity)
+
+
 def stage(state, candidate, current, configure):
     kver = (candidate / "pgo-kernel-release.txt").read_text().strip()
     marker = state / (kver + "." + current["checksum"] + ".bundle")
@@ -385,8 +392,8 @@ def main():
             require(platform.release() == release, "Wrong final optimized kernel")
             require(args.suspend, "Pass --suspend to include the required physical sleep/wake check")
             report = state / "acceptance.json"
-            if report.is_file() and read_json(report).get("status") == "PASS":
-                print("Acceptance already passed:", report)
+            if report.is_file() and acceptance_matches(read_json(report), current, release):
+                print("Acceptance already passed for this deployment:", report)
                 return
             run("python3", TOOLS / "release-check.py", "--expected", release, "--candidate", final,
                 "--output", report, "--suspend")
