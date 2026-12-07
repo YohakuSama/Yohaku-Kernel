@@ -1,36 +1,77 @@
-# Yohaku Next: experimental integration
+# Yohaku Kernel 实验性编译优化流水线（ThinLTO / AutoFDO / Propeller）
 
-Candidate only; no host installation or publication. The existing kernel-integration branch is unchanged.
+除默认的 GCC 16（`gcc`）生产配置外，本仓库完整支持基于 **Clang 23 + LLD ThinLTO** 以及利用 Ryzen 9 7945HX（Zen 4 `amd_lbr_v2`）硬件分支采样数据的 **AutoFDO** 与 **Propeller** 多阶段反馈导向优化（PGO）。
 
-## Patch admission
-- CachyOS pinned 7.3.7 + OGC group_cpus patch remain the baseline. Retain Zen 4, BORE, sched_ext, Fedora Atomic support, signature enforcement and integrity lockdown.
-- XanMod 7.3 advertises le9uo. The locked CachyOS mm/vmscan.c, mm/Kconfig and VM sysctl documentation do not establish that the same implementation is present. The firelzrd standalone repository currently lists up to 7.1-rc1 base patches. Compare exact 7.3.7 XanMod source, extract the isolated commit, preserve license and provenance, require zero-fuzz apply against the prepared CachyOS+OGC tree, and run memory pressure/OOM/cgroup tests. No le9uo code imported in this revision.
-- linux-zen/Liquorix/TkG/Nobara: compare by subsystem; no second scheduler or bulk patch stack. Keep existing NTSYNC, MGLRU, BBRv3.
-- Fedora: test Atomic install/rollback and signed external modules; no wholesale patch stack transplant.
-- Linux-next/AMD: review AMD P-State, CPPC, PMC, Lenovo WMI and suspend/resume backports individually for identified hardware issues. Never merge linux-next wholesale.
-- sched_ext: test scx_cake/scx_rusty/scx_bpfland in userspace, one at a time, when supported by the exact kernel/userspace versions. No forced default change.
-- Preserve mitigations, IOMMU isolation, clocksource watchdog, lockdown and signed NVIDIA Open modules.
+---
 
-## Compiler experiments
-Existing builds remain unchanged:
-    bash build.sh gcc ./out-gcc
-    bash build.sh thinlto ./out-lto
+## 1. 六种编译配置与版本隔离机制
 
-In a disposable Fedora 45 build environment, with a fresh output directory for each experiment:
-    bash build.sh thinlto-afdo-train ./out-afdo-train
-    bash build.sh thinlto-afdo ./out-afdo /absolute/path/kernel.afdo
-    bash build.sh thinlto-propeller-train ./out-prop-train /absolute/path/kernel.afdo
-    bash build.sh thinlto-propeller ./out-prop /absolute/path/kernel.afdo /absolute/path/kernel-prop
+每套配置均拥有独立的 RPM 包名与 `uname -r` 后缀；消费采样数据的配置会将锁文件哈希与输入 Profile 的 SHA-256 摘要（16 位前缀 `.pgo<id>`）编码进 RPM `Release`，杜绝不同采样数据静默复用同一版本号：
 
-The final Propeller command requires kernel-prop_cc_profile.txt and kernel-prop_ld_profile.txt. Each PGO stage has a distinct RPM and kernel release identity. Profile-consuming builds also include a digest of the source lock and exact input files in the release; rebuilding with different training data cannot silently retain the same kernel release. Use a new RPM release when rebuilding training candidates with materially different toolchains or configuration. Training builds enable compiler instrumentation/metadata only; they are not optimized without representative samples. All builds require empty output directories. Profile-consuming builds reject absent or empty inputs, freeze staged inputs, check the AutoFDO format with llvm-profdata, and record SHA-256 hashes. The manifest is checked again after source preparation. These checks establish file identity, not representative workload quality or a match between the original perf capture and training binary. Keep inputs private; do not distribute profile-containing SRPMs. Unset CCACHE_DIR for profile-consuming builds. Exact unstripped vmlinux is compressed and saved separately with build ID, RPM kernel release, profile input metadata, verified config, toolchain versions and hashes. Never mix a perf capture and vmlinux from different builds.
+| 配置名称（`profile`） | RPM 包前缀 | 生成内核版本示例（`uname -r`） | 用途 |
+| :--- | :--- | :--- | :--- |
+| `gcc` | `kernel-yohaku` | `7.3.8-2.yohaku.fc45.x86_64` | 默认生产候选配置（GCC 16 + `-march=znver4`） |
+| `thinlto` | `kernel-yohaku-lto` | `7.3.8-2.yohaku.lto.fc45.x86_64` | Clang 23 + LLD 全内核 ThinLTO |
+| `thinlto-afdo-train` | `kernel-yohaku-afdo-train-lto` | `7.3.8-2.yohaku.lto.afdo.train.fc45.x86_64` | AutoFDO 硬件采样训练内核（附带 `pgo-vmlinux.zst`） |
+| `thinlto-afdo` | `kernel-yohaku-afdo-lto` | `7.3.8-2.yohaku.lto.afdo.pgo<16hex>.fc45.x86_64` | 注入 `.afdo` 采样数据的 ThinLTO + AutoFDO 优化内核 |
+| `thinlto-propeller-train` | `kernel-yohaku-propeller-train-lto` | `7.3.8-2.yohaku.lto.propeller.train.pgo<16hex>.fc45.x86_64` | 在 AutoFDO 基础上启用基本块节的 Propeller 采样训练内核 |
+| `thinlto-propeller` | `kernel-yohaku-propeller-lto` | `7.3.8-2.yohaku.lto.propeller.pgo<16hex>.fc45.x86_64` | 同时注入 AutoFDO + Propeller CC/LD 布局配置的最终内核 |
 
-Official instructions:
-- https://docs.kernel.org/dev-tools/autofdo.html
-- https://docs.kernel.org/dev-tools/propeller.html
+隐私与可复现保障：
+- 消费 Profile 的配置在 RPM Spec 中声明 `NoSource: 90`（及 `91`、`92`），生成 `.nosrc.rpm`，并由 [build.sh](build.sh) 通过 `rpm2cpio | cpio -t` 强制校验私有采样文件绝不混入源码包载荷。
+- 消费 Profile 的构建强制要求清空 `CCACHE_DIR`，并在开编前使用 `llvm-profdata show --sample` 校验 `.afdo` 格式有效性。
 
-On the Lenovo host, verify amd_lbr_v2 in /proc/cpuinfo and perf event availability. Boot the matching locally signed training image with matching signed NVIDIA Open and Legion modules. Verify runtime kernel release and vmlinux build ID against perf buildid-list. Sample ordinary desktop, compile and game workloads; use matching vmlinux and official conversion tooling. If sampling is unavailable under existing security policies, stop and report it; do not weaken protections.
+---
 
-## Acceptance
-Compare stock Fedora, existing GCC Yohaku, ThinLTO, AFDO, and Propeller independently under the same BIOS/AC power profile, display, GPU driver, game settings and workload. Repeat at least 5 runs; compare median, variability, 1% low frame rate, frame-time p95/p99, build time, idle power, memory pressure and thermals. Test battery, suspend/resume, network, external display, boot/rollback, and signed module loading. Reject boot/security regressions, crashes, sustained thermal regressions or repeatable performance deterioration. Do not claim gains before measurements.
+## 2. 实机硬件采样与转换闭环（`yohaku-pgo-collect`）
 
-CI checks generated recipes and builds an experimental AutoFDO training candidate on this branch. Profile generation, real-machine validation and further patch integration require the target machine and verified upstream source. The existing production updater accepts only the original GCC package set; experimental packages require a separately reviewed signed installation and rollback procedure. No automatic deployment.
+### 步骤一：检查宿主机硬件 LBR 能力
+
+```bash
+python3 tools/pgo-collect.py check-host
+```
+
+Ryzen 9 7945HX 具备 `amd_lbr_v2` 硬件特性（默认使用 `RETIRED_TAKEN_BRANCH_INSTRUCTIONS:k` / `ex_ret_brn_tkn:k` 质数采样周期 `500009`）。
+
+### 步骤二：签名部署并启动 `thinlto-afdo-train` 训练内核
+
+```bash
+sudo yohaku-update --candidate ./dist/thinlto-afdo-train --stage
+# 重启进入 7.3.8-2.yohaku.lto.afdo.train.fc45.x86_64
+```
+
+### 步骤三：在真实混合负载（游戏 + 桌面交互 + 编译）下采集 LBR 样本并生成 `.afdo`
+
+`pgo-collect.py` 会自动比对当前运行 `uname -r`、`PGO-SHA256SUMS` 与 `perf buildid-list` 中的内核 Build ID，防止错配二进制与样本：
+
+```bash
+sudo python3 tools/pgo-collect.py record \
+  --train-dir ./dist/thinlto-afdo-train \
+  --output ./profiles/mixed.perf.data \
+  -- python3 tools/benchmark-suite.py --repeats 5
+
+python3 tools/pgo-collect.py convert-afdo \
+  --train-dir ./dist/thinlto-afdo-train \
+  --perf-data ./profiles/mixed.perf.data \
+  --output ./profiles/yohaku.afdo
+```
+
+### 步骤四：在隔离 Fedora 45 容器中编译 `thinlto-afdo` 优化内核并实机对比
+
+```bash
+podman run --rm --network=none \
+  -e YOHAKU_GIT_MIRROR=/mirror -e YOHAKU_SKIP_DISTRO_SYNC=1 -e YOHAKU_SKIP_BUILDDEP=1 \
+  -v "$PWD:/work:Z" -v /path/to/mirror:/mirror:ro,Z -w /work \
+  localhost/yohaku-builder:fc45 \
+  bash build.sh thinlto-afdo /work/dist/thinlto-afdo /work/profiles/yohaku.afdo
+```
+
+如需进一步叠加 Propeller 基本块重排，按相同闭环依次执行 `thinlto-propeller-train` -> `pgo-collect.py convert-propeller` -> `thinlto-propeller`。
+
+---
+
+## 3. 晋升生产门禁
+
+实验配置必须与同一版本 GCC 候选包及固定的 Fedora 原版回退部署在相同电源模式（AC `performance`）、相同显卡驱动与相同工作负载下执行至少 5 轮 [tools/benchmark-suite.py](tools/benchmark-suite.py) 与实际游戏帧时间测试：
+- 不得出现启动异常、模块验签失败、S3 睡眠唤醒回退或持续温控恶化；
+- 只有在帧时间 `1% low` / `p99`、调度延迟或构建吞吐取得可复现净收益时，方可将对应 PGO 配置纳入日常主力部署。

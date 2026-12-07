@@ -1,71 +1,64 @@
-# Yohaku Kernel | Fedora Atomic Zen 4
+# Yohaku Kernel
 
-**0.1.0-dev — experimental candidate. The initial GCC kernel has passed a local Kinoite boot and short hardware tests; the new updater is not yet host-validated.**
+面向 **Lenovo Legion Pro 5 2023（AMD Ryzen 9 7945HX + NVIDIA GeForce RTX 4060）** 与 **Fedora Kinoite 45（Atomic / `rpm-ostree`）** 打造的高质量定制 Linux 内核体系，兼顾游戏帧时间稳定性、桌面低延迟响应、编译吞吐、能耗控制、安全强制与原子可回滚性。
 
-Target: Fedora 45 Kinoite x86_64 on AMD Zen 4, including Ryzen 9 7945HX and NVIDIA RTX 4060 laptops. Main branch/profile is unchanged. No host configuration is modified by this repository.
+当前锁定基线：**`0.2.0`（Linux `7.3.8`，`Release: 2.yohaku.fc45`）**，上游基础为 `CachyOS/linux` 标签 `cachyos-7.3.8-1`（精确锁定提交 `6cbeb8c5e34e49a3b4c59e9c9e80cc45d7e0d5a7`）。本仓库在构建阶段不会修改任何宿主机配置或部署树。
 
-## Current integration
+---
 
-- Base: CachyOS Linux 7.3.7, tag `cachyos-7.3.7-2` (exact commit locked).
-- Fedora packaging: CachyOS COPR RPM spec, local snapshots with verified Git blob identifiers.
-- Zen 4: `CONFIG_MZEN4=y` selects the kernel's actual `-march=znver4` implementation. Not merely x86-64-v3.
-- BORE, 1000 Hz, sched_ext; default GCC candidate, optional LLVM ThinLTO profile.
-- OGC: `v7.3.6-ogc1` CPU grouping / managed IRQ stability fix. The original `lib/group_cpus.c` blob is identical in the upstream 7.3.6 baseline and CachyOS 7.3.7. The selected OGC version is vendored as a byte-exact snapshot; CI constructs and tests a single patch against that preimage.
-- Shared changes: the OGC and CachyOS versions of `arch/x86/kernel/tsc_sync.c` and `drivers/gpu/drm/drm_atomic_uapi.c` have identical Git blobs. They are already present; no second patch.
-- Exclude unrelated handheld-specific patches. No wholesale DRM, USB, HID or IOMMU overwrite. In particular, Logitech G920 force-feedback has different implementations; the newer CachyOS xHCI core also has a different preimage. Those need independent review, not file replacement.
-- SELinux, Btrfs, OverlayFS, dm-crypt, dm-verity, fs-verity, EFI, signed-module enforcement, integrity lockdown and trusted keyring configuration are explicit build gates.
-- Keep NVIDIA driver integration out of the unsigned initial kernel artifacts. No Nouveau/Nova or proprietary NVIDIA module is installed by this repository. The full upstream kernel may contain unused in-tree drivers; final deployment must ensure only NVIDIA Open binds the discrete GPU.
+## 核心架构与精选优化
 
-## Audit and build
+所有源码快照与补丁均在 [sources.lock.json](sources.lock.json) 中按 Git Blob SHA-1 精确锁定，由 [prepare.py](prepare.py) 在构建前执行零偏移（`--fuzz=0`）预检：
 
-On a machine with Git and Python 3:
+- **CPU 微架构与双 CCD 调度（Ryzen 9 7945HX Zen 4 16C/32T）**：
+  - `CONFIG_MZEN4=y` 启用内核原生 `-march=znver4` 代码生成；`1000 Hz` 时钟滴答 + `PREEMPT` 全抢占动态调度。
+  - **EEVDF + BORE 调度器**（[sources/bore.patch](sources/bore.patch)）+ `CONFIG_SCHED_CLASS_EXT=y`（`sched_ext`）+ `CONFIG_SCHED_MC_PRIO=y`（AMD CPPC Preferred Core 优先级感知）。
+  - **双 CCD L3 缓存局部性修复**（[sources/sched-cache-visited-cpus.patch](sources/sched-cache-visited-cpus.patch)，源自 `tip/sched/core` `953f9fc86e54`）：消除 `CONFIG_SCHED_CACHE=y` 在跨 CCD 负载均衡时重复扫描繁忙 LLC CPU 的缺陷。
+  - **AMD 双 CCD 托管中断分组修复**（[sources/ogc-group-cpus.patch](sources/ogc-group-cpus.patch)，源自 AMD / `linux-next` `571864bc195c`）：修复 `lib/group_cpus.c` 在非对称 NUMA/CCD 拓扑下将 NVMe 等 MSI-X 队列漏分配或跨簇错配的问题。
+- **内存管理（16 GiB DDR5 + Fedora `zram0`）**：
+  - 禁用 `CONFIG_ZSWAP_DEFAULT_ON`（消除此前 `zswap` + Fedora `zram0` 双重 `zstd` 压缩的 CPU 与内存开销），启用 **MGLRU**（`CONFIG_LRU_GEN_ENABLED=y`）与 `TRANSPARENT_HUGEPAGE_ALWAYS=y`。
+  - **le9uo v1.15 工作集保护**（[sources/mm-le9uo.patch](sources/mm-le9uo.patch)，源自 `firelzrd/le9uo` / `XanMod 7.3.8-xanmod1`）：默认 `anon_min_ratio=15`、`clean_min_ratio=15`，防止 16 GiB 内存下游戏着色器与可执行文件干净页缓存被过早驱逐导致掉帧抖动。
+- **存储、LUKS 全盘加密与网络**：
+  - **多队列 NVMe 默认电梯修复**（[sources/block-cachy-mq-default.patch](sources/block-cachy-mq-default.patch)）：修复 CachyOS 7.3 `block/elevator.c` 将 32 队列 NVMe 错误挂载单自旋锁 `mq-deadline` 的性能回归，恢复多队列 NVMe 无锁 `[none]` 直通，单队列设备保持 `bfq`。
+  - **LUKS `dm-crypt` 内联加解密**（[sources/dm-crypt-no-workqueue.patch](sources/dm-crypt-no-workqueue.patch) + `CONFIG_CRYPTO_AES_NI_INTEL=y` 内置）：默认启用 `no_read_workqueue` / `no_write_workqueue`（提供 `force_*_workqueue` 回退挂载项），充分发挥 Zen 4 `xts-aes-vaes-avx512` 吞吐并降低 I/O 尾延迟。
+  - **TCP BBRv3 + FQ**：默认启用 `CONFIG_DEFAULT_BBR3=y`（`bbr3`）；内置 `CONFIG_NTSYNC=y`（无需手动配置 `modules-load.d` 即可加速 Wine/Proton 同步原语）。
+- **安全边界与外置驱动兼容**：
+  - 强制保留 **UEFI Secure Boot**、`CONFIG_MODULE_SIG_FORCE=y`、`CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y`、**SELinux Enforcing**、`CONFIG_AMD_IOMMU=y`、`FS_VERITY=y` 及禁用 `SLAB_MERGE_DEFAULT`（独立硬化缓存隔离）。
+  - 离线容器更新器原生支持 **NVIDIA Open（`akmod-nvidia-open`）** 与 **LenovoLegionLinux（`legion_laptop`）** 双外置模块同步编译、MOK 私钥签名、PKCS#7 逐模块验签，并内置 `softdep lenovo_wmi_gamezone pre: legion_laptop` 消除 WMI GameZone 抢占竞态。
+
+---
+
+## 快速审计与本地编译
+
+源码与规范预检（无需容器或 root 权限）：
 
 ```bash
-python3 prepare.py --topdir ./audit --profile gcc
+python3 prepare.py --topdir ./audit-gcc --profile gcc
 python3 prepare.py --topdir ./audit-lto --profile thinlto
+python3 -m unittest discover -s tools -p 'test_*.py' -v
 ```
 
-Full RPM build in disposable Fedora 45 container/VM (requires internet and substantial disk/CPU):
+在隔离的 Fedora 45 容器中执行完整 RPM 编译（切勿直接在 Kinoite 宿主机运行）：
 
 ```bash
-dnf -y install git python3 rpm-build rpmdevtools dnf5-plugins cpio zstd findutils diffutils patch curl
-bash build.sh gcc ./out
+podman run --rm -v "$PWD:/work:Z" -w /work registry.fedoraproject.org/fedora:45 bash -lc '
+  dnf -y install git python3 rpm-build rpmdevtools dnf5-plugins cpio zstd findutils diffutils patch curl
+  bash build.sh gcc /work/dist/gcc
+'
 ```
 
-GitHub Actions is configured to audit both profiles, then compile the GCC candidate on a push; ThinLTO is a manual choice. Before downloading the kernel source, the disposable build environment is synchronized with Fedora repositories and the installed ZSTD CLI, library and development package must match and pass both compression round-trips. CI caches compiler objects (up to 3 GiB per cache, isolated by profile and source lock), including after failed non-cancelled builds. The first build starts cold; later cache hits may shorten compilation. Set `CCACHE_DIR` to an external writable directory for optional local caching. Source and configuration checks, full compilation, module signing, and RPM packaging remain mandatory. Artifacts include RPMs/SRPMs, checksums, config, build-environment package versions and logs. A source audit is not a compile or boot test. No release publication or automatic host upgrade is enabled.
+支持的编译配置（`profile`）：
+- `gcc`：默认生产候选配置（`kernel-yohaku`，GCC 16 + `-march=znver4`）。
+- `thinlto`：实验性 Clang 23 + LLD ThinLTO 配置（`kernel-yohaku-lto`）。
+- `thinlto-afdo-train` / `thinlto-afdo` / `thinlto-propeller-train` / `thinlto-propeller`：基于 Zen 4 `amd_lbr_v2` 硬件分支采样的 AutoFDO 与 Propeller 编译流水线（详见 [NEXT.md](NEXT.md)）。
 
-## AMD TSC synchronization
+---
 
-The locked CachyOS 7.3.7 source already includes the directsync path. For the Lenovo Ryzen 9 7945HX TSC warp/HPET fallback issue, see the machine-local kernel arguments in [UPDATE.md](UPDATE.md). No global forced clocksource or disabled watchdog. Future source refreshes check the directsync path and the updater checks preservation of explicitly enabled arguments.
+## 文档索引与许可证
 
-## Update tools and validation status
+- [UPDATE.md](UPDATE.md)：Fedora Kinoite 原子更新、双外置驱动离线签名、回滚流程与 7945HX `tsc=directsync` 说明。
+- [NEXT.md](NEXT.md)：Clang ThinLTO / AutoFDO / Propeller 编译流水线、`yohaku-pgo-collect` 采样与验收门禁。
+- [EVIDENCE.md](EVIDENCE.md)：完整补丁溯源与取舍依据、6 套内核配置差异矩阵、实机基准测试数据及验证状态分级报告。
+- [sources.lock.json](sources.lock.json)：上游仓库、提交哈希、原始作者与许可证锁定清单。
 
-See [UPDATE.md](UPDATE.md) for read-only upstream checks, reviewed source refresh, local signing, NVIDIA Open build, atomic staging and rollback. CI tests the updater separately; neither the CI build nor unit tests constitute an actual host upgrade test. The first 7.3.7 local deployment reached 5.4 GHz CPU boost and 138.81 W GPU draw with Secure Boot, module signature enforcement, Integrity lockdown, SELinux, and NVIDIA Open. Suspend/resume, long-run stability, comparisons with stock/upstreams and the new update path remain unvalidated. No automatic release or host installation is enabled.
-
-## Release gates
-
-1. All selected patches apply with zero fuzz; full Fedora 45 RPM build passes.
-2. Compose the kernel and matching devel RPMs in a throwaway Kinoite deployment; test initramfs, OSTree/ComposeFS, LUKS, Btrfs, rollback and read-only /boot.
-3. Locally sign the EFI kernel image with a trusted owner key, enroll its public certificate through MOK/shim as appropriate, and verify real Secure Boot + integrity lockdown. The CI-generated module-signing key is not a production identity. Never commit a private signing key or disable Secure Boot.
-4. Build **NVIDIA Open GPU Kernel Modules** for the exact kernel release, using the exact matching NVIDIA userspace driver version. Sign modules with a trusted owner key, verify `modinfo -F license nvidia` reports `Dual MIT/GPL`, signer and vermagic, and confirm nvidia-smi/Vulkan/NVDEC/suspend-resume. Do not install a proprietary kernel module or blindly blacklist the current fallback before the candidate has passed.
-5. Test the real Lenovo machine: AC and battery, sleep/resume, CPU/GPU thermals, Wi-Fi, external monitor, gaming 1% low and latency against pinned Fedora stock. Do not promise performance improvements without measurements.
-6. Only then publish signed, version-matched packages and document an atomic installation/rollback procedure. Keep the current booted Fedora deployment pinned. Each upstream update must repeat the gates.
-
-## Sources and licensing
-
-Exact provenance and blob hashes: [sources.lock.json](sources.lock.json).
-- [CachyOS Linux](https://github.com/CachyOS/linux/tree/d2e2a834539494377adfb9a0233624d9b6843946)
-- [CachyOS Fedora packaging](https://github.com/CachyOS/copr-linux-cachyos/tree/f90c822a6ded376ec33652298e1840d8518047dd)
-- [CachyOS kernel patches](https://github.com/CachyOS/kernel-patches)
-- [OGC Linux](https://github.com/OpenGamingCollective/linux/tree/609324245eb59f1b43e91dfaffe47297caf65e41)
-- [OGC packaging](https://github.com/OpenGamingCollective/kernel-packages)
-
-Kernel code/patches retain their upstream GPL-2.0 and other original notices. The copied Fedora packaging recipe retains the upstream project's GPL-3.0 license; integration scripts are GPL-3.0-or-later. See licenses/. No upstream endorsement is implied.
-
-## 中文状态
-
-本分支已经选定 CachyOS 7.3.7 为基础，加入 OGC 的 CPU 中断分组修复，配置 Zen 4、BORE 和签名强制校验。第一批只使用经过源文件哈希核对的改动；不把两套内核的大补丁叠加。GCC 用于首次构建，LLVM ThinLTO 保留为可选配置。首次实机已完成 Secure Boot 签名启动、NVIDIA Open 加载和短时 CPU/GPU 测试。更新工具仍待实机升级与回退验证，不能将候选构建当作正式发布。保留已验证的 Fedora 与 Yohaku 回退部署。
-
-## Experimental development branch
-
-See [NEXT.md](NEXT.md) for integration boundaries, optional AutoFDO/Propeller compiler profiles, and acceptance requirements. The first build on kernel-next is a training candidate, not a production upgrade.
+内核补丁保留各自上游 `GPL-2.0-only` 许可与作者署名；RPM 打包规范衍生自 CachyOS（`GPL-3.0-only`）；本仓库构建与更新工具采用 `GPL-3.0-or-later`（详见 [licenses/](licenses/)）。

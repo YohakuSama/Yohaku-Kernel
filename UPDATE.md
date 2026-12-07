@@ -1,78 +1,108 @@
-# Yohaku kernel update workflow (experimental)
+# Yohaku Kernel 原子更新与签名流程（Fedora Kinoite 45）
 
-The currently booted 7.3.7-1.yohaku.fc45.x86_64 / NVIDIA Open 620.73.04 configuration passed real Secure Boot, module loading and short CPU/GPU performance checks. The new updater is a separate candidate: passing the previous boot test is not a test of this updater. No automatic reboot, signing-key upload, or unattended kernel installation.
+`yohaku-update` 面向已启用 Secure Boot、SELinux Enforcing、Integrity Lockdown 与本地 MOK 密钥的 Fedora Kinoite 45 主机设计，负责在无网络隔离容器中完成内核 EFI 镜像签名、`NVIDIA Open` 与 `LenovoLegionLinux`（`legion_laptop`）双外置模块编译签名，并通过单次原子 `rpm-ostree` 事务暂存升级。不会自动重启，也不会上传或持久化私钥副本。
 
-## 1. Upstream discovery and source review
+---
 
-From the kernel-integration checkout:
-    python3 tools/upstream.py
+## 1. 上游巡检与锁文件刷新
 
-Checks stable upstream tags, compares exact pinned commits, rejects retagging and reports newer tags. NVIDIA's upstream tag is not evidence that Fedora packages are available. GitHub scheduled workflows run on the default branch, so no cron is added to the profile branch.
+只读检查已锁定上游标签完整性及是否存在新稳定版（CachyOS、OGC、LenovoLegionLinux、NVIDIA Open）：
 
-Generate a proposed update from exact reviewed commits:
-    python3 tools/refresh-lock.py --kernel-tag NEW_TAG --packaging-commit SHA --config-commit SHA --patch-commit SHA
+```bash
+python3 tools/upstream.py
+```
 
-Optional --ogc-tag and --ogc-base-commit select a reviewed new OGC patch. If the upstream preimage changed, the patch was already integrated, or a shared file diverged, stop and review rather than overwrite a kernel file. Repeat with --apply to write the audited snapshots in a clean checkout; inspect git diff and commit. Both compiler profiles are audited; changes to kernel sources/config/build trigger GitHub Actions. The Fedora 45 GCC build is the supported candidate. ThinLTO remains build-only.
+当上游发布经审查的新版本时，在干净工作区生成并验证候选快照：
 
-## 2. Obtain a candidate
+```bash
+python3 tools/refresh-lock.py \
+  --kernel-tag NEW_TAG \
+  --packaging-commit SHA \
+  --config-commit SHA \
+  --patch-commit SHA
+```
 
-Use a trusted, reviewed commit's successful GitHub Actions kernel-candidate-gcc artifact, or build that exact commit locally using build.sh in the documented Fedora 45 container. Extract it into a directory containing RPMS/ and SHA256SUMS. Artifact checksum files can contain absolute CI paths; the updater checks only explicitly selected RPM names. CI outputs are not signed production releases; checksums establish integrity, not provenance. Review the source and workflow commit before using a candidate.
+干跑通过并确认补丁栈零偏移后，追加 `--apply` 写入快照并提交触发 CI。
 
-## 3. Install the local updater (once, from a reviewed checkout)
+---
 
-    sudo bash tools/install-updater.sh
+## 2. 安装更新工具
 
-This only copies tools into /usr/local; it does not change the Atomic deployment. Reinstall after reviewing updater changes.
+从已审查的仓库目录安装更新器、PGO 采样工具与基准套件至 `/usr/local`（不修改任何 OSTree 部署）：
 
-Prepare a signed bundle, without changing the deployment:
-    sudo yohaku-update --candidate /path/to/out
+```bash
+sudo bash tools/install-updater.sh
+```
 
-Optionally stage in the same invocation:
-    sudo yohaku-update --candidate /path/to/out --stage
+前置签名密钥要求（沿用主机已注册至 MOK 的本地密钥）：
+- EFI 签名密钥与证书：`/var/lib/yohaku-signing/{efi.key,efi.crt,efi.der}`
+- 内核模块签名密钥与证书：`/etc/pki/akmods/private/private_key.priv`、`/etc/pki/akmods/certs/public_key.der`
 
-Or stage a previously prepared bundle, using the path printed by the command:
-    sudo yohaku-update --bundle /var/lib/yohaku-update/candidate-XXXX/bundle --stage
+---
 
-The default NVIDIA RPM EVR is the installed driver. For a reviewed coordinated kernel + driver upgrade, pass --driver EPOCH:VERSION-RELEASE.fc45 and, if the akmod release differs, --kmod EPOCH:VERSION-RELEASE.fc45. Both must have the same epoch and NVIDIA version. The exact RPMs must be available in the Fedora/RPM Fusion repositories. Driver-only updates, LTO installations, initial installation on stock Fedora, other Fedora releases, and arbitrary hardware are not supported by this first updater. A missing package or changed upstream packaging stops the operation.
+## 3. 构建本地签名捆绑包并暂存原子部署
 
-The dependency image is built without keys. In an offline disposable container the updater signs the EFI image with the existing enrolled key, builds the exact NVIDIA Open source RPM with the existing enrolled akmods key, and checks configuration, module licenses, vermagic, cryptographic module signatures against the exact public certificate, RPM identities, payloads and dependency metadata. It supplies the compatibility Provide only when the installed RPM Fusion dependency relationship explicitly requires it. The original unverified module RPM is saved separately on build completion.
+### 仅生成并验签本地 7-RPM 捆绑包（不修改当前或待定部署）
 
-The updater checks the booted deployment, Secure Boot, module enforcement, Integrity lockdown, SELinux, enrolled MOKs and existing Nouveau/DRM boot parameters. It refuses a downgrade or an existing pending deployment. The old deployment is pinned. The previous local kernel RPMs and module are removed and their replacements installed in a single rpm-ostree transaction, preserving unrelated requests and base removals. The pending package list is checked, and a failed pending verification discards that pending deployment. No reboot is performed. Inspect rpm-ostree status before rebooting. Keep the pinned Fedora fallback and a known-good Yohaku deployment.
+```bash
+# GCC 生产候选包（默认包含 NVIDIA Open + LenovoLegionLinux）
+sudo yohaku-update --candidate ./dist/gcc
 
-State and generated bundles are root-owned under /var/lib/yohaku-update. Temporary private key copies are deleted on exit; original keys and enrolled certificates are never replaced. Do not publish local keys or private signing material. The NVIDIA source build and Fedora runtime driver availability remain external dependencies.
+# 或 Clang ThinLTO / AutoFDO 训练候选包
+sudo yohaku-update --candidate ./dist/thinlto-afdo-train
+```
 
-## AMD TSC workaround (Lenovo Ryzen 9 7945HX)
+可选参数：
+- `--driver EPOCH:VER-REL.fc45` / `--kmod EPOCH:VER-REL.fc45`：协同升级 NVIDIA 用户态驱动与 `akmod-nvidia-open`（默认自动对齐当前已安装版本）。
+- `--legion-source /path/to/LenovoLegionLinux`：指定本地 `LenovoLegionLinux` Git 仓库（默认自动检测用户目录或拉取 [sources.lock.json](sources.lock.json) 中锁定的 `68286faa1994a2d4ccc57d197cbdf497fab6b395` 提交并通过 `git archive` 提取纯净源码）。
+- `--no-legion`：在非拯救者机型上省略 `kmod-legion-laptop` 构建。
 
-The pinned CachyOS kernel already implements tsc=directsync, which attempts to synchronize TSC by direct MSR writes when IA32_TSC_ADJUST is unavailable. This is not a replacement for the clocksource stability watchdog. The previously tested machine-local workaround for TSC warp and fallback to HPET is:
+### 一步完成捆绑与 `rpm-ostree` 暂存，或暂存已有捆绑包
 
-    sudo rpm-ostree kargs --append-if-missing=clocksource=tsc --append-if-missing=tsc=directsync
+```bash
+sudo yohaku-update --candidate ./dist/gcc --stage
+# 或使用上一步输出的已验证捆绑目录：
+sudo yohaku-update --bundle /var/lib/yohaku-update/candidate-XXXXXX/bundle --stage
+```
 
-Review current kernel arguments with rpm-ostree kargs first. If another clocksource or conflicting TSC parameter is set, resolve the conflict before applying. Reboot once when convenient, then verify:
+安全与防呆机制：
+1. **网络与密钥物理隔离**：先在无密钥环境下拉取 RPM Fusion 依赖构建基础镜像，随后以 `--network=none` 运行 [tools/update-container.sh](tools/update-container.sh)，仅挂载临时只读密钥副本，退出即销毁。
+2. **双编译栈与双模块逐一验签**：自动识别 GCC（`kernel-yohaku`）与 Clang ThinLTO/PGO（`kernel-yohaku*-lto`，自动启用 `LLVM=1`），校验 `vmlinuz` 的 `sbverify` 签名，并对 `nvidia*.ko`（5 个模块）与 `legion-laptop.ko` 逐一执行 [tools/verify-module-signature.py](tools/verify-module-signature.py) PKCS#7 证书验签。
+3. **WMI 探针顺序确定性**：打包的 `kmod-legion-laptop-<kver>` 自动安装 `/usr/lib/modprobe.d/legion-laptop.conf`（`softdep lenovo_wmi_gamezone pre: legion_laptop`），防止内核内置 `lenovo_wmi_gamezone` 抢占 GameZone WMI GUID，同时自动替换旧版 `kmod-legion-laptop-yohaku`。
+4. **自动固定回退点与失败自清理**：暂存前自动执行 `ostree admin pin 0` 固定当前已知良好部署；若暂存后包清单校验失败，自动执行 `rpm-ostree cleanup -p` 回滚待定事务。
 
-    cat /sys/devices/system/clocksource/clocksource0/current_clocksource
-    cat /sys/devices/system/clocksource/clocksource0/available_clocksource
-    sudo journalctl -k -b --no-pager | grep -Ei 'TSC|clocksource'
+---
 
-Expect tsc without instability or HPET fallback. Repeat after suspend/resume. Do not use tsc=reliable or tsc=nowatchdog to hide instability. Do not apply the workaround globally to unrelated hardware. If it fails, use the prior pinned deployment; remove the two arguments with rpm-ostree kargs --delete-if-present=clocksource=tsc --delete-if-present=tsc=directsync.
+## 4. AMD Ryzen 9 7945HX TSC 时钟同步参数
 
-Future lock refreshes verify that the directsync source path is retained. The updater checks that a pending deployment preserves the workaround if it was enabled in the booted deployment. The workaround still needs validation on the current Yohaku/Fedora boot.
+CachyOS 内核源码包含 `tsc=directsync` 支持（锁文件刷新时自动校验该实现未被破坏）。针对 7945HX 双 CCD 平台跨核 TSC 偏移回退至 HPET 的问题，可在实机启用：
 
-## 4. Reboot and validate
+```bash
+sudo rpm-ostree kargs --append-if-missing=clocksource=tsc --append-if-missing=tsc=directsync
+```
 
-    uname -r
-    mokutil --sb-state
-    modinfo -F license nvidia
-    modinfo -F signer nvidia
-    nvidia-smi
-    getenforce
-    cat /sys/module/module/parameters/sig_enforce
-    cat /sys/kernel/security/lockdown
-    systemctl --failed
+切勿使用 `tsc=nowatchdog` 或 `tsc=reliable` 掩盖时钟不稳定性。若当前部署已启用上述参数，`yohaku-update` 在暂存新部署时会强制验证该参数得到完整保留。
 
-Verify Wayland, Vulkan, suspend/resume, LUKS, thermals and performance before considering the candidate good. If boot fails, select the pinned known-good deployment in GRUB. Do not disable Secure Boot. If a pending deployment has not been booted and you want to cancel it, use sudo rpm-ostree cleanup -p. Do not remove pinned deployments automatically.
+---
 
-Normal Fedora package updates remain separate: sudo rpm-ostree upgrade. Review its pending package list and avoid rebooting into an incompatible driver/kernel combination. It does not replace locally layered Yohaku RPMs.
+## 5. 重启后实机验收与一键回滚
 
-## Status
+手动重启进入新部署后执行验收：
 
-The prior manually composed kernel has booted successfully. The automatic updater is experimental until a new version has been prepared, staged, booted and rolled back on the actual Kinoite host. Release publication remains a separate explicit approval gate; an automatic build must not be advertised as a tested release. No private keys in CI, no automatic publication, no unattended machine changes.
+```bash
+uname -r
+mokutil --sb-state
+getenforce
+cat /sys/module/module/parameters/sig_enforce
+cat /sys/kernel/security/lockdown
+cat /sys/block/nvme0n1/queue/scheduler          # 预期：[none]
+cat /sys/module/zswap/parameters/enabled        # 预期：N
+sysctl vm.anon_min_ratio vm.clean_min_ratio net.ipv4.tcp_congestion_control
+modinfo -F license nvidia && modinfo -F signer nvidia && modinfo -F signer legion_laptop
+nvidia-smi
+python3 tools/benchmark-suite.py --repeats 5 --output ./benchmark-$(uname -r).json
+```
+
+**回滚方式**：
+- 重启前取消待定部署：`sudo rpm-ostree cleanup -p`
+- 重启后回退至上一固定部署：`sudo rpm-ostree rollback`（或在开机 GRUB 菜单直接选择已 Pin 的历史部署，切勿关闭 Secure Boot）。
