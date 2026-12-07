@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PATTERNS = {
     "cachyos": r"cachyos-(\d+)\.(\d+)\.(\d+)-(\d+)",
     "ogc": r"v(\d+)\.(\d+)\.(\d+)-ogc(\d+)",
+    "legion": r"v(\d+)\.(\d+)\.(\d+)",
     "nvidia": r"v?(\d+)\.(\d+)\.(\d+)",
 }
 NVIDIA = "https://github.com/NVIDIA/open-gpu-kernel-modules.git"
@@ -37,7 +38,18 @@ def parse_refs(raw):
 
 def remote_tags(url):
     raw = subprocess.check_output(
-        ["git", "ls-remote", "--tags", url], text=True, timeout=90,
+        [
+            "git",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.https://github.com.helper=",
+            "ls-remote",
+            "--tags",
+            url,
+        ],
+        text=True,
+        timeout=90,
         env={**__import__("os").environ, "GIT_TERMINAL_PROMPT": "0"},
     )
     return parse_refs(raw)
@@ -52,7 +64,9 @@ def newest(kind, tags):
 
 def check(lock, nvidia_version=None):
     report = {}
-    for kind, key in (("cachyos", "kernel"), ("ogc", "ogc")):
+    for kind, key in (("cachyos", "kernel"), ("ogc", "ogc"), ("legion", "legion")):
+        if key not in lock and key == "legion":
+            continue
         entry = lock[key]
         refs = remote_tags(entry["repository"])
         if refs.get(entry["ref"]) != entry["commit"]:

@@ -1,0 +1,24 @@
+name: Yohaku upstream tag audit
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  upstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify locked tags and report newer upstream releases
+        run: |
+          python3 tools/upstream.py | tee upstream-report.txt
+          {
+            echo "## Upstream Release & Tag Integrity Audit"
+            echo '```json'
+            sed -n '/^{/,/^}/p' upstream-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

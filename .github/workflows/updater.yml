@@ -1,27 +1,46 @@
 name: Yohaku update tools
 on:
   push:
-    branches: [kernel-integration]
+    branches:
+      - main
+      - 'dev/**'
+      - 'research/**'
     paths:
       - 'tools/**'
       - 'prepare.py'
+      - 'build.sh'
       - 'sources.lock.json'
+      - 'sources/**'
+      - '.github/workflows/updater.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'tools/**'
+      - 'prepare.py'
+      - 'build.sh'
+      - 'sources.lock.json'
+      - 'sources/**'
       - '.github/workflows/updater.yml'
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: yohaku-updater-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Syntax and unit tests
+      - name: Syntax, unit tests, and profile preflight
         run: |
-          python3 -m py_compile tools/*.py
-          bash -n tools/update-container.sh
-          bash -n tools/install-updater.sh
+          python3 -m py_compile prepare.py tools/*.py
+          bash -n build.sh tools/update-container.sh tools/install-updater.sh
           python3 -m unittest discover -s tools -p 'test_*.py' -v
           python3 prepare.py --topdir audit-gcc --profile gcc
           python3 prepare.py --topdir audit-lto --profile thinlto
+          python3 prepare.py --topdir audit-afdo --profile thinlto-afdo-train

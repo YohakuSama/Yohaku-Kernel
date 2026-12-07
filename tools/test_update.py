@@ -1,46 +1,60 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import importlib.util
 import json
-import tempfile
-import subprocess
 import shutil
+import subprocess
+import tarfile
+import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import upstream
 
 HERE = Path(__file__).resolve().parent
+
+
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, HERE / path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
+
 update = load("update", "yohaku-update.py")
 verify = load("verify", "verify-module-signature.py")
 refresh = load("refresh", "refresh-lock.py")
 
+
 class UpstreamTests(unittest.TestCase):
     def test_numeric_tag_order_and_peeled_commit(self):
-        a, b, c = "a"*40, "b"*40, "c"*40
-        tags = upstream.parse_refs(f"{a}\trefs/tags/cachyos-7.3.9-1\n{b}\trefs/tags/cachyos-7.3.10-2\n{c}\trefs/tags/cachyos-7.3.10-2^{{}}\n{a}\trefs/tags/cachyos-7.4-rc1-1")
-        self.assertEqual(upstream.newest("cachyos", tags), {"tag":"cachyos-7.3.10-2","commit":c})
+        a, b, c = "a" * 40, "b" * 40, "c" * 40
+        tags = upstream.parse_refs(
+            f"{a}\trefs/tags/cachyos-7.3.9-1\n"
+            f"{b}\trefs/tags/cachyos-7.3.10-2\n"
+            f"{c}\trefs/tags/cachyos-7.3.10-2^{{}}\n"
+            f"{a}\trefs/tags/cachyos-7.4-rc1-1"
+        )
+        self.assertEqual(upstream.newest("cachyos", tags), {"tag": "cachyos-7.3.10-2", "commit": c})
         self.assertIsNone(upstream.tag_version("ogc", "v7.4-rc1-ogc1"))
+        self.assertEqual(upstream.tag_version("legion", "v0.1.10"), (0, 1, 10))
+
     def test_reject_retag(self):
-        lock = {"kernel":{"repository":"fake","ref":"cachyos-7.3.7-2","commit":"a"*40}}
-        with patch.object(upstream, "remote_tags", return_value={"cachyos-7.3.7-2":"b"*40}):
+        lock = {"kernel": {"repository": "fake", "ref": "cachyos-7.3.7-2", "commit": "a" * 40}}
+        with patch.object(upstream, "remote_tags", return_value={"cachyos-7.3.7-2": "b" * 40}):
             with self.assertRaises(RuntimeError):
                 upstream.check(lock)
+
 
 class TSCTests(unittest.TestCase):
     def test_directsync_source_gate(self):
         source = b'if (!strcmp(str, "directsync")) tsc_allow_direct_sync = 1;'
-        sync = b'if (tsc_allow_direct_sync) write_tsc_adjustment(0);'
+        sync = b"if (tsc_allow_direct_sync) write_tsc_adjustment(0);"
         refresh.verify_directsync(source, sync)
         with self.assertRaises(RuntimeError):
             refresh.verify_directsync(b"", sync)
         with self.assertRaises(RuntimeError):
             refresh.verify_directsync(source, b"")
+
     def test_preserve_opted_in_tsc_arguments(self):
         current = ["quiet", "clocksource=tsc", "tsc=directsync"]
         update.verify_tsc_args(current, current)
@@ -50,57 +64,193 @@ class TSCTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             update.verify_tsc_args(current, current + ["clocksource=hpet"])
 
+
 class BundleTests(unittest.TestCase):
     def test_manifest_relocation_and_duplicates(self):
         with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp)/"SHA256SUMS"
-            p.write_text("a"*64+"  /work/out/RPMS/x86_64/example.rpm\n")
-            self.assertEqual(update.manifest(p), {"example.rpm":"a"*64})
-            p.write_text(p.read_text()+"b"*64+"  /other/example.rpm\n")
+            p = Path(tmp) / "SHA256SUMS"
+            p.write_text("a" * 64 + "  /work/out/RPMS/x86_64/example.rpm\n")
+            self.assertEqual(update.manifest(p), {"example.rpm": "a" * 64})
+            p.write_text(p.read_text() + "b" * 64 + "  /other/example.rpm\n")
             with self.assertRaises(RuntimeError):
                 update.manifest(p)
+
+    def test_profile_inference_and_progression(self):
+        cases = {
+            "7.3.8-2.yohaku.fc45.x86_64": "kernel-yohaku",
+            "7.3.8-2.yohaku.lto.fc45.x86_64": "kernel-yohaku-lto",
+            "7.3.8-2.yohaku.lto.afdo.train.fc45.x86_64": "kernel-yohaku-afdo-train-lto",
+            "7.3.8-2.yohaku.lto.afdo.pgo0123456789abcdef.fc45.x86_64": "kernel-yohaku-afdo-lto",
+            "7.3.8-2.yohaku.lto.propeller.train.pgo0123456789abcdef.fc45.x86_64": "kernel-yohaku-propeller-train-lto",
+            "7.3.8-2.yohaku.lto.propeller.pgo0123456789abcdef.fc45.x86_64": "kernel-yohaku-propeller-lto",
+        }
+        for kver, expected_base in cases.items():
+            self.assertEqual(update.infer_base_from_kver(kver), expected_base)
+        # Upgrade GCC 7.3.8-1 -> 7.3.8-2
+        update.verify_version_progression(
+            "kernel-yohaku",
+            "7.3.8-2.yohaku.fc45.x86_64",
+            "7.3.8-1.yohaku.fc45.x86_64",
+        )
+        # Transition afdo-train -> afdo at same 7.3.8-2 base
+        update.verify_version_progression(
+            "kernel-yohaku-afdo-lto",
+            "7.3.8-2.yohaku.lto.afdo.pgo0123456789abcdef.fc45.x86_64",
+            "7.3.8-2.yohaku.lto.afdo.train.fc45.x86_64",
+        )
+        # Transition thinlto -> gcc at same 7.3.8-2 base
+        update.verify_version_progression(
+            "kernel-yohaku",
+            "7.3.8-2.yohaku.fc45.x86_64",
+            "7.3.8-2.yohaku.lto.fc45.x86_64",
+        )
+        # Reject downgrade 7.3.8-2 -> 7.3.7-1 even across profiles
+        with self.assertRaises(RuntimeError):
+            update.verify_version_progression(
+                "kernel-yohaku-lto",
+                "7.3.7-1.yohaku.lto.fc45.x86_64",
+                "7.3.8-2.yohaku.fc45.x86_64",
+            )
+
+    def test_mokutil_nonzero_enrolled(self):
+        ok_proc = MagicMock(returncode=1, stdout="/etc/pki/akmods/certs/public_key.der is already enrolled\n")
+        with patch.object(subprocess, "run", return_value=ok_proc):
+            update.verify_mok_enrolled(Path("/etc/pki/akmods/certs/public_key.der"))
+        bad_proc = MagicMock(returncode=1, stdout="/etc/pki/akmods/certs/public_key.der is NOT enrolled\n")
+        with patch.object(subprocess, "run", return_value=bad_proc):
+            with self.assertRaises(RuntimeError):
+                update.verify_mok_enrolled(Path("/etc/pki/akmods/certs/public_key.der"))
+
+    def test_booted_deployment_with_staged_entry(self):
+        payload = json.dumps(
+            {
+                "deployments": [
+                    {"checksum": "staged123", "booted": False, "staged": True},
+                    {"checksum": "booted456", "booted": True, "staged": False},
+                ]
+            }
+        )
+        with patch.object(update, "run", return_value=payload):
+            self.assertEqual(
+                update.booted_deployment(require_clean_pending=False)["checksum"],
+                "booted456",
+            )
+            with self.assertRaises(RuntimeError):
+                update.booted_deployment(require_clean_pending=True)
+
     def test_module_trailer(self):
         sig = b"signature"
-        header = b"\0\0\2\0\0\0\0\0"+len(sig).to_bytes(4,"big")
-        self.assertEqual(verify.split_signature(b"module"+sig+header+verify.MAGIC),(b"module",sig))
+        header = b"\0\0\2\0\0\0\0\0" + len(sig).to_bytes(4, "big")
+        self.assertEqual(verify.split_signature(b"module" + sig + header + verify.MAGIC), (b"module", sig))
         with self.assertRaises(ValueError):
             verify.split_signature(b"bad")
+
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not available")
     def test_module_signature_cryptographic(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
+
             def cmd(*args):
-                subprocess.run(["openssl", *map(str,args)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            cmd("req","-x509","-newkey","rsa:2048","-nodes","-subj","/CN=Yohaku test only",
-                "-keyout",p/"key.pem","-out",p/"cert.pem","-days","1")
-            cmd("x509","-in",p/"cert.pem","-outform","DER","-out",p/"cert.der")
-            payload=b"synthetic module payload"
-            (p/"data").write_bytes(payload)
-            cmd("cms","-sign","-binary","-in",p/"data","-signer",p/"cert.pem","-inkey",p/"key.pem",
-                "-outform","DER","-out",p/"sig","-nosmimecap","-noattr","-nocerts")
-            sig=(p/"sig").read_bytes()
-            header=b"\0\0\2\0\0\0\0\0"+len(sig).to_bytes(4,"big")
-            mod=p/"test.ko"
-            mod.write_bytes(payload+sig+header+verify.MAGIC)
-            verify.verify(mod,p/"cert.der")
-            mod.write_bytes(b"tampered"+payload+sig+header+verify.MAGIC)
+                subprocess.run(
+                    ["openssl", *map(str, args)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+            cmd(
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-subj",
+                "/CN=Yohaku test only",
+                "-keyout",
+                p / "key.pem",
+                "-out",
+                p / "cert.pem",
+                "-days",
+                "1",
+            )
+            cmd("x509", "-in", p / "cert.pem", "-outform", "DER", "-out", p / "cert.der")
+            payload = b"synthetic module payload"
+            (p / "data").write_bytes(payload)
+            cmd(
+                "cms",
+                "-sign",
+                "-binary",
+                "-in",
+                p / "data",
+                "-signer",
+                p / "cert.pem",
+                "-inkey",
+                p / "key.pem",
+                "-outform",
+                "DER",
+                "-out",
+                p / "sig",
+                "-nosmimecap",
+                "-noattr",
+                "-nocerts",
+            )
+            sig = (p / "sig").read_bytes()
+            header = b"\0\0\2\0\0\0\0\0" + len(sig).to_bytes(4, "big")
+            mod = p / "test.ko"
+            mod.write_bytes(payload + sig + header + verify.MAGIC)
+            verify.verify(mod, p / "cert.der")
+            mod.write_bytes(b"tampered" + payload + sig + header + verify.MAGIC)
             with self.assertRaises(subprocess.CalledProcessError):
-                verify.verify(mod,p/"cert.der")
-    def test_current_request_plan(self):
-        kver = "7.3.7-1.yohaku.fc45.x86_64"
-        evr = "3:620.73.04-1.fc45"
-        local = [x+"-"+kver for x in update.PARTS]+["kmod-nvidia-open-"+kver+"-"+evr+".x86_64","FlClash-other"]
-        req = [update.DRIVER+"-"+evr+".x86_64",update.CUDA+"-"+evr+".x86_64","fish"]
-        d = {"requested-local-packages":local,"requested-packages":req}
-        old,new = update.plan_requests(d,evr,evr)
-        self.assertEqual(len(old),6)
-        self.assertEqual(new,[])
-        old,new = update.plan_requests(d,"3:620.73.04-2.fc45",evr)
-        self.assertEqual(len(old),8)
-        self.assertEqual(len(new),2)
-        self.assertNotIn("fish",old)
+                verify.verify(mod, p / "cert.der")
+
+    def test_current_request_plan_gcc_and_lto_and_legion(self):
+        kver = "7.3.8-1.yohaku.fc45.x86_64"
+        evr = "3:620.85.02-1.fc45"
+        local = [
+            *(x + "-" + kver for x in update.PARTS),
+            "kmod-nvidia-open-" + kver + "-" + evr + ".x86_64",
+            "kmod-legion-laptop-yohaku",
+            "FlClash-other",
+        ]
+        req = [update.DRIVER + "-" + evr + ".x86_64", update.CUDA + "-" + evr + ".x86_64", "fish"]
+        d = {"requested-local-packages": local, "requested-packages": req}
+        old, new = update.plan_requests(d, evr, evr, include_legion=False)
+        self.assertEqual(len(old), 6)
+        self.assertNotIn("kmod-legion-laptop-yohaku", old)
+        self.assertEqual(new, [])
+
+        old_legion, _ = update.plan_requests(d, evr, evr, include_legion=True)
+        self.assertEqual(len(old_legion), 7)
+        self.assertIn("kmod-legion-laptop-yohaku", old_legion)
+
+        # Also test upgrading FROM a ThinLTO deployment
+        lto_kver = "7.3.8-2.yohaku.lto.fc45.x86_64"
+        lto_local = [
+            *(x + "-" + lto_kver for x in update.kernel_parts("kernel-yohaku-lto")),
+            "kmod-nvidia-open-" + lto_kver + "-" + evr + ".x86_64",
+            f"kmod-legion-laptop-{lto_kver}-0.1.10-2.git68286faa.fc45.x86_64",
+        ]
+        d_lto = {"requested-local-packages": lto_local, "requested-packages": req}
+        old_lto, new_drv = update.plan_requests(d_lto, "3:620.85.02-2.fc45", evr, include_legion=True)
+        self.assertEqual(len(old_lto), 9)
+        self.assertEqual(len(new_drv), 2)
+        self.assertNotIn("fish", old_lto)
         with self.assertRaises(RuntimeError):
-            update.plan_requests({"requested-local-packages":[]},evr,evr)
+            update.plan_requests({"requested-local-packages": []}, evr, evr)
+
+    @unittest.skipUnless(Path("/var/home/lenovo/LenovoLegionLinux/.git").exists(), "Local Legion checkout absent")
+    def test_stage_legion_archive_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tar_path = Path(tmp) / "legion-source.tar"
+            info = update.stage_legion_archive(tar_path, Path("/var/home/lenovo/LenovoLegionLinux"))
+            self.assertEqual(info["version"], "0.1.10")
+            self.assertTrue(tar_path.is_file())
+            with tarfile.open(tar_path) as tf:
+                names = set(tf.getnames())
+            self.assertIn("kernel_module/legion-laptop.c", names)
+            self.assertIn("LICENSE", names)
+            self.assertNotIn("kernel_module/legion-laptop.ko", names)
+
 
 if __name__ == "__main__":
     unittest.main()
