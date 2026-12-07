@@ -274,16 +274,26 @@ def mains_online():
     return "1" in values
 
 
+def wait_for_power_state(predicate, message, attempts=21):
+    # Allow ACPI/EC notifications to settle after the user presses Enter.
+    for attempt in range(attempts):
+        if predicate():
+            return
+        if attempt + 1 < attempts:
+            time.sleep(0.5)
+    raise RuntimeError(message)
+
+
 def battery_transition():
+    battery = Path("/sys/class/power_supply/BAT0")
+    verify(read(battery / "type") == "Battery", "Expected internal BAT0 battery")
     verify(mains_online(), "Start the battery transition with AC connected")
     input("Disconnect AC power, then press Enter. ")
     try:
-        verify(not mains_online(), "AC is still connected")
-        batteries = [{"name": supply.name, "status": bench.read_text_opt(supply / "status"),
-                      "capacity": bench.read_text_opt(supply / "capacity")}
-                     for supply in Path("/sys/class/power_supply").glob("*")
-                     if bench.read_text_opt(supply / "type") == "Battery"]
-        verify(any(b["status"] == "Discharging" for b in batteries), "Battery discharge not observed")
+        wait_for_power_state(lambda: not mains_online() and read(battery / "status") == "Discharging",
+                             "AC disconnect/internal battery discharge not observed within 10 seconds")
+        batteries = [{"name": battery.name, "status": read(battery / "status"),
+                      "capacity": read(battery / "capacity")}]
         result = {"batteries": batteries,
                   "platform_profile": read("/sys/firmware/acpi/platform_profile"),
                   "epp": read("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"),
@@ -293,7 +303,7 @@ def battery_transition():
                and result["clocksource"] == "tsc", result)
     finally:
         input("Reconnect AC power, then press Enter. ")
-    verify(mains_online(), "AC power was not restored")
+        wait_for_power_state(mains_online, "AC power was not restored within 10 seconds")
     result["ac_restored"] = True
     return result
 

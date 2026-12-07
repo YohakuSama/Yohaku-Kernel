@@ -52,6 +52,14 @@ class AcceptanceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "pending deployments"):
                 check.deployment_identity()
 
+    def test_power_state_waits_for_delayed_notification(self):
+        with patch.object(check.time, "sleep") as sleep:
+            states = iter([False, False, True])
+            check.wait_for_power_state(lambda: next(states), "timeout")
+            self.assertEqual(sleep.call_count, 2)
+            with self.assertRaisesRegex(RuntimeError, "timeout"):
+                check.wait_for_power_state(lambda: False, "timeout", attempts=3)
+
     def test_empty_error_journal_is_not_an_error(self):
         with patch.object(check, "command", side_effect=["-- No entries --", "boot OK", ""]):
             self.assertEqual(check.journal()["other_kernel_errors"], [])
