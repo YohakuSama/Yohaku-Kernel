@@ -105,3 +105,7 @@ podman run --rm --network=none \
 ### perf 样本 Build ID 校验
 
 采样前先从运行内核的 sysfs Build ID 与训练 ELF 清单进行严格匹配。新版 perf 显式启用传统 Build ID 表（`--no-buildid-mmap --no-no-buildid --buildid-all`），`-N` 只禁止缓存更新。先执行约 6 秒的单线程 syscall 短采样，验证内核 Build ID 和真实 LBR 分支，再执行完整训练。短采样不作为训练数据。任何采样失败均保留私有 `.perf-probe-*` 或 `.perf-record-*` 目录，拒绝发布未通过校验的文件。保持 Secure Boot、SELinux 与 lockdown 不变。
+
+### 从失败的内核 RPM 编译继续
+
+在原镜像、原训练数据与已经执行过 `%prep` 的构建目录均保留时，显式执行 `python3 tools/personal-pgo.py --configure-nvidia-testing --suspend --resume-build`。脚本对照重新生成的 spec、锁定源码清单、私有配置输入、已准备的内核配置和编译器版本，验证通过才使用 RPM 正常 `-ba --noprep` 续编译；不会跳过打包与验收，也不会删除失败目录。续编译限定四个并发任务。每次保存独立的 `<profile>-build-<timestamp>.log`。存在 RPM 或完整性清单时拒绝续编译，以免覆盖既有成果。若真实编译错误仍存在，应根据日志首个错误修复，不重复盲目尝试。

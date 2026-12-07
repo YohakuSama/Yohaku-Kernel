@@ -143,13 +143,32 @@ def ensure_mirror(state):
     return mirror
 
 
-def image_run(image, *args, mirror=None):
+def run_logged(command, log):
+    # Use exclusive creation so no failed compiler log is overwritten.
+    with log.open("x", encoding="utf-8") as output:
+        with subprocess.Popen([str(a) for a in command], cwd=ROOT, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, errors="replace") as process:
+            for line in process.stdout:
+                output.write(line)
+                output.flush()
+                print(line, end="", flush=True)
+            status = process.wait()
+    require(status == 0, f"Kernel build failed; complete compiler output: {log}")
+
+
+def image_run(image, *args, mirror=None, resume=False, log=None):
     mounts = ["-v", str(ROOT) + ":/work:Z", "-w", "/work"]
     if mirror:
         mounts += ["-v", str(mirror) + ":/mirror:ro,Z",
                    "-e", "YOHAKU_GIT_MIRROR=/mirror", "-e", "YOHAKU_SKIP_DISTRO_SYNC=1",
-                   "-e", "YOHAKU_SKIP_BUILDDEP=1", "-e", "YOHAKU_JOBS=12"]
-    run("podman", "run", "--rm", "--network=none", *mounts, image, *args)
+                   "-e", "YOHAKU_SKIP_BUILDDEP=1", "-e", "YOHAKU_JOBS=4" if resume else "YOHAKU_JOBS=12"]
+        if resume:
+            mounts += ["-e", "YOHAKU_RESUME_BUILD=1"]
+    command = ["podman", "run", "--rm", "--network=none", *mounts, image, *args]
+    if log is None:
+        run(*command)
+    else:
+        run_logged(command, log)
 
 
 def toolchain(image):
@@ -158,8 +177,9 @@ def toolchain(image):
                capture=True).splitlines()
 
 
-def build(state, image, mirror, profile, inputs):
+def build(state, image, mirror, profile, inputs, resume=False):
     target = state / profile
+    resuming = False
     # Reuse the user's earlier AutoFDO training build only when all checks,
     # source lock and exact compiler package versions match the frozen image.
     candidates = [target]
@@ -178,14 +198,20 @@ def build(state, image, mirror, profile, inputs):
         except (RuntimeError, OSError, ValueError) as exc:
             if path == target:
                 # Preserve failed output instead of deleting a user's artifacts.
-                raise RuntimeError(f"Partial or mismatched build {path}: {exc}. Move it aside before rebuilding.") from exc
+                if resume:
+                    resuming = True
+                    break
+                raise RuntimeError(f"Partial or mismatched build {path}: {exc}. Inspect logs and use --resume-build for an eligible prepared tree.") from exc
             print("Existing external training build not reused:", exc, flush=True)
     arguments = [profile, inside(target)]
     if inputs:
         arguments.append(inside(inputs["yohaku.afdo"]))
     if profile == PROFILES[2]:
         arguments.append(inside(inputs["yohaku_cc_profile.txt"]).removesuffix("_cc_profile.txt"))
-    image_run(image, "bash", "build.sh", *arguments, mirror=mirror)
+    # Store each attempt outside the output tree so it remains empty on a new build.
+    import time
+    log = state / f"{profile}-build-{time.time_ns()}.log"
+    image_run(image, "bash", "build.sh", *arguments, mirror=mirror, resume=resuming, log=log)
     verify_build(target, profile, inputs)
     require(versions <= set((target / "build-environment.txt").read_text().splitlines()), "Build toolchain changed")
     return target
@@ -290,6 +316,8 @@ def main():
                     help="Explicitly allow a scoped NVIDIA-only testing source")
     ap.add_argument("--training-seconds", type=int, default=180)
     ap.add_argument("--suspend", action="store_true", help="Include real sleep/wake in final acceptance")
+    ap.add_argument("--resume-build", action="store_true",
+                    help="Explicitly resume an incomplete prepared RPM tree after checking frozen inputs")
     args = ap.parse_args()
     require(os.geteuid() != 0, "Run as the desktop user, not sudo")
     require(args.training_seconds >= 120, "Use at least 120 seconds of mixed load per training stage")
@@ -326,7 +354,7 @@ def main():
         image = ensure_image(state, "builder", TOOLS / "pgo-builder.Containerfile", builder=True)
         converter = ensure_image(state, "converter", TOOLS / "pgo-converter.Containerfile")
         mirror = ensure_mirror(state)
-        train = build(state, image, mirror, PROFILES[0], {})
+        train = build(state, image, mirror, PROFILES[0], {}, resume=args.resume_build)
         if step == "start":
             stage(state, train, current, args.configure_nvidia_testing)
             return
@@ -334,7 +362,7 @@ def main():
             raw = record(state, train, "afdo", args.training_seconds)
             convert(state, train, raw, [afdo], converter, "convert-afdo",
                     "--train-dir", inside(train), "--perf-data", inside(raw), "--output", inside(afdo))
-            prop_train = build(state, image, mirror, PROFILES[1], {"yohaku.afdo": afdo})
+            prop_train = build(state, image, mirror, PROFILES[1], {"yohaku.afdo": afdo}, resume=args.resume_build)
             stage(state, prop_train, current, args.configure_nvidia_testing)
             return
         prop_train = state / PROFILES[1]
@@ -345,7 +373,7 @@ def main():
         convert(state, prop_train, raw, [cc, ld], converter, "convert-propeller",
                 "--train-dir", inside(prop_train), "--perf-data", inside(raw),
                 "--output-prefix", inside(state / "yohaku"))
-        final = build(state, image, mirror, PROFILES[2], final_inputs)
+        final = build(state, image, mirror, PROFILES[2], final_inputs, resume=args.resume_build)
         stage(state, final, current, args.configure_nvidia_testing)
 
 

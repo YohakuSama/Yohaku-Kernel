@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import hashlib
+import sys
 import importlib.util
 import tempfile
 import unittest
@@ -32,3 +33,13 @@ class PersonalWorkflowTests(unittest.TestCase):
             manifest.write_text(digest + "  ../../outside\n")
             with self.assertRaises(RuntimeError):
                 personal.verify_sums(root, manifest)
+
+    def test_logged_failure_retains_complete_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "compiler.log"
+            with self.assertRaisesRegex(RuntimeError, "complete compiler output"):
+                personal.run_logged([sys.executable, "-c",
+                                     "import sys; print('compiler first error'); sys.exit(1)"], log)
+            self.assertIn("compiler first error", log.read_text())
+            with self.assertRaises(FileExistsError):
+                personal.run_logged([sys.executable, "-c", "print('overwrite')"], log)

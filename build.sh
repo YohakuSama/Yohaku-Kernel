@@ -28,14 +28,69 @@ fi
 if [[ -e "$top" && ! -d "$top" ]]; then
     echo "Output must be a directory" >&2; exit 1
 fi
-if [[ -d "$top" && -n "$(find "$top" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
-    echo "Every build requires an empty output directory" >&2; exit 1
+resume="${YOHAKU_RESUME_BUILD:-0}"
+if [[ "$resume" == 1 ]]; then
+    [[ "${YOHAKU_SKIP_DISTRO_SYNC:-0}" == 1 && "${YOHAKU_SKIP_BUILDDEP:-0}" == 1 ]] || {
+        echo "Resume requires the original frozen build image" >&2; exit 1;
+    }
+    [[ "$profile" == thinlto-propeller-train || "$profile" == thinlto-propeller || "$profile" == thinlto-afdo-train ]] || {
+        echo "Resume is limited to personal PGO builds" >&2; exit 1;
+    }
+    [[ -f "$top/SPECS/kernel-yohaku.spec" && -s "$top/SOURCES/linux-source.tar.gz" &&
+       -f "$top/source-date-epoch" && -s "$top/build-environment.txt" &&
+       ! -e "$top/SHA256SUMS" && ! -e "$top/PGO-SHA256SUMS" ]] || {
+        echo "No eligible incomplete build; refusing to change existing output" >&2; exit 1;
+    }
+    [[ -z "$(find "$top/RPMS" "$top/SRPMS" -type f -name '*.rpm' -print -quit)" ]] || {
+        echo "Existing RPMs need review; refusing resume" >&2; exit 1;
+    }
+    cmp "$top/sources.lock.json" sources.lock.json
+    # Regenerate only the recipe and input files in a private scratch directory.
+    # Do not rewrite the original build tree or its profile inputs.
+    scratch=$(mktemp -d)
+    trap 'rm -rf -- "$scratch"' EXIT
+    check_args=(--topdir "$scratch" --profile "$profile")
+    if [[ "$profile" == thinlto-propeller-train || "$profile" == thinlto-propeller ]]; then
+        check_args+=(--afdo-profile "$(realpath "$3")")
+        if [[ "$profile" == thinlto-propeller ]]; then
+            check_args+=(--propeller-prefix "$(realpath -m "$4")")
+        fi
+    fi
+    python3 prepare.py "${check_args[@]}"
+    cmp "$scratch/SPECS/kernel-yohaku.spec" "$top/SPECS/kernel-yohaku.spec"
+    cmp "$scratch/pgo-inputs.json" "$top/pgo-inputs.json"
+    if [[ -f "$top/pgo-inputs.initial.json" ]]; then
+        cmp "$top/pgo-inputs.initial.json" "$top/pgo-inputs.json"
+    fi
+    for source in "$scratch"/SOURCES/*; do
+        cmp "$source" "$top/SOURCES/${source##*/}"
+    done
+    mapfile -d '' -t configs < <(find "$top/BUILD" -maxdepth 3 -type f -name .config -print0)
+    [[ ${#configs[@]} -eq 1 ]] || { echo "Expected one prepared kernel .config" >&2; exit 1; }
+    config="${configs[0]}"
+    for cfg in LTO_CLANG_THIN AUTOFDO_CLANG MODULE_SIG_FORCE SECURITY_SELINUX LOCK_DOWN_KERNEL_FORCE_INTEGRITY; do
+        grep -qx "CONFIG_$cfg=y" "$config"
+    done
+    if [[ "$profile" == thinlto-propeller* ]]; then
+        grep -qx 'CONFIG_PROPELLER_CLANG=y' "$config"
+    fi
+    grep -qx 'CONFIG_ANON_MIN_RATIO=15' "$config"
+    grep -qx 'CONFIG_CLEAN_MIN_RATIO=15' "$config"
+    echo "PASS: original recipe, source lock, profile inputs and prepared configuration"
+    rm -rf -- "$scratch"
+    trap - EXIT
+elif [[ "$resume" != 0 ]]; then
+    echo "Invalid YOHAKU_RESUME_BUILD" >&2; exit 1
+elif [[ -d "$top" && -n "$(find "$top" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+    echo "Every new build requires an empty output directory" >&2; exit 1
 fi
 # Resolve build dependencies and check the compression toolchain before fetching Linux.
 if [[ "${YOHAKU_SKIP_DISTRO_SYNC:-0}" != 1 ]]; then
     dnf -y --refresh distro-sync
 fi
-python3 prepare.py "${prepare_args[@]}"
+if [[ "$resume" == 0 ]]; then
+    python3 prepare.py "${prepare_args[@]}"
+fi
 # Freeze compiler inputs at preparation time, rather than rereading mutable
 # files supplied by the caller after dependency resolution.
 case "$profile" in
@@ -44,7 +99,9 @@ case "$profile" in
         if [[ "$profile" == thinlto-propeller ]]; then
             prepare_args+=(--propeller-prefix "$top/SOURCES/yohaku")
         fi
-        cp "$top/pgo-inputs.json" "$top/pgo-inputs.initial.json";;
+        if [[ "$resume" == 0 ]]; then
+            cp "$top/pgo-inputs.json" "$top/pgo-inputs.initial.json"
+        fi;;
 esac
 spec="$top/SPECS/kernel-yohaku.spec"
 if [[ "${YOHAKU_SKIP_BUILDDEP:-0}" != 1 ]]; then
@@ -60,11 +117,20 @@ fi
 
 # DNF may update a library without its CLI. Verify the final installed versions
 # and both compression paths used by Kbuild and the RPM spec.
-rpm -q "${packages[@]}" gcc clang lld llvm rust | tee "$top/build-environment.txt"
-if [[ "$profile" != gcc ]]; then
-    clang --version | tee -a "$top/build-environment.txt"
-    ld.lld --version | tee -a "$top/build-environment.txt"
-    rustc --version | tee -a "$top/build-environment.txt"
+environment_report() {
+    rpm -q "${packages[@]}" gcc clang lld llvm rust
+    if [[ "$profile" != gcc ]]; then
+        clang --version
+        ld.lld --version
+        rustc --version
+    fi
+}
+if [[ "$resume" == 1 ]]; then
+    environment_report > "$top/build-environment.resume.txt"
+    cmp "$top/build-environment.txt" "$top/build-environment.resume.txt"
+    cat "$top/build-environment.resume.txt"
+else
+    environment_report | tee "$top/build-environment.txt"
 fi
 if [[ -f "$top/pgo-inputs.initial.json" ]]; then
     # Reject unreadable or empty sample profiles before the long compile.
@@ -89,7 +155,9 @@ for codec in kernel symvers; do
 done
 echo "PASS: matched ZSTD versions and compression/decompression preflight"
 
-python3 prepare.py "${prepare_args[@]}" --fetch-source
+if [[ "$resume" == 0 ]]; then
+    python3 prepare.py "${prepare_args[@]}" --fetch-source
+fi
 if [[ -f "$top/pgo-inputs.initial.json" ]]; then
     cmp "$top/pgo-inputs.initial.json" "$top/pgo-inputs.json" || {
         echo "Profile inputs changed during preparation" >&2; exit 1;
@@ -114,6 +182,12 @@ if [[ -n "${CCACHE_DIR:-}" ]]; then
     args+=(--define "_yohaku_cc CC=\"ccache $compiler\"")
 fi
 # Full compilation; neither NVIDIA proprietary nor Open modules are installed on the host.
+if [[ "$resume" == 1 ]]; then
+    # --noprep is the normal RPM resume option, not --short-circuit.
+    # Keep all build/install/packaging and post-build validation stages.
+    echo "Resuming prepared source tree without unpacking or patching again"
+    args+=(--noprep)
+fi
 rpmbuild -ba "${args[@]}" "$spec"
 find "$top/RPMS" -type f -name '*.rpm' -print
 mapfile -d '' -t cores < <(find "$top/RPMS" -type f -name 'kernel-yohaku*-core-*.rpm' -print0)
