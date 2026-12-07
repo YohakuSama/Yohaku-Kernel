@@ -32,7 +32,10 @@ def parse_perf_kernel_build_ids(text):
     for line in text.splitlines():
         parts = line.split()
         if len(parts) >= 2 and re.fullmatch(r"[0-9a-f]{20,64}", parts[0]):
-            if parts[1] == "[kernel.kallsyms]" or Path(parts[1]).name == "vmlinux":
+            name = parts[1]
+            if (name in ("[kernel.kallsyms]", "[kernel.kallsyms]_text",
+                         "[kernel.kallsyms]_stext")
+                    or re.fullmatch(r"vmlinux(?:-[0-9][^/]*)?", Path(name).name)):
                 ids.add(parts[0])
     return ids
 
@@ -109,6 +112,56 @@ def cmd_check_host(_args):
     print(f"Recommended perf branch event: {' '.join(event_args)}")
 
 
+def record_command(perf_bin, event_args, period, data, workload):
+    # Newer perf defaults to buildid-mmap, which can omit HEADER_BUILD_ID.
+    # Explicitly retain the conventional table understood by offline converters.
+    # -N disables the local cache only, not the build-ID table.
+    return [perf_bin, "record", *event_args, "-a", "-N", "--no-buildid-mmap",
+            "--no-no-buildid", "--buildid-all", "-b", "-c", str(period),
+            "-o", str(data), "--", *workload]
+
+
+def verify_running_build_id(perf_bin, expected):
+    # This verifies the running kernel, independently of its uname string.
+    # It cannot substitute for the Build ID embedded in each recorded sample.
+    actual = subprocess.check_output([perf_bin, "buildid-list", "--kernel"],
+                                     text=True).strip()
+    require(actual == expected,
+            f"Running kernel Build ID {actual!r} differs from training ELF {expected}")
+
+
+def preserve_sample_access(path):
+    os.chmod(path, 0o700 if path.is_dir() else 0o600)
+    if os.environ.get("SUDO_UID") and os.environ.get("SUDO_GID"):
+        os.chown(path, int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
+
+
+def record_checked(perf_bin, event_args, period, out, workload, expected, minimum, probe=False):
+    # Retain rejected data under a separate private directory for diagnosis.
+    # Never expose a failed sample under the validated output filename.
+    work = Path(tempfile.mkdtemp(prefix=".perf-probe-" if probe else ".perf-record-",
+                                 dir=out.parent))
+    data = work / "perf.data"
+    try:
+        subprocess.run(record_command(perf_bin, event_args, period, data, workload), check=True)
+        verify_perf_matches_vmlinux([data], expected)
+        count = count_branch_samples(perf_bin, data)
+        require(count >= minimum, f"Only {count} branch-stack samples; required {minimum}")
+        verify_running_build_id(perf_bin, expected)
+        if not probe:
+            preserve_sample_access(data)
+            os.link(data, out)
+    except Exception:
+        for path in work.iterdir():
+            preserve_sample_access(path)
+        preserve_sample_access(work)
+        print(f"REJECTED sample retained privately at {work}", flush=True)
+        raise
+    else:
+        shutil.rmtree(work)
+        print(f"PASS: {'probe' if probe else 'training'}: {count} verified branch-stack samples, kernel Build ID {expected}", flush=True)
+
+
 def cmd_record(args):
     require(os.geteuid() == 0, "Hardware kernel LBR sampling requires root (sudo)")
     _, expected_build_id, expected_kver = verify_train_dir(args.train_dir.resolve())
@@ -122,6 +175,7 @@ def cmd_record(args):
     perf_bin = shutil.which("perf")
     require(perf_bin is not None, "Install perf before recording hardware profiles")
     event_args = select_perf_branch_args(cap, perf_bin)
+    verify_running_build_id(perf_bin, expected_build_id)
     out = args.output.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     require(not out.exists(), "Refusing to overwrite an existing perf sample")
@@ -130,19 +184,16 @@ def cmd_record(args):
     if workload and workload[0] == "--":
         workload = workload[1:]
     require(bool(workload), "Specify a workload command after '--' (e.g. -- sleep 60)")
-    with tempfile.TemporaryDirectory(prefix=".perf-record-", dir=out.parent) as tmp:
-        data = Path(tmp) / "perf.data"
-        cmd = [perf_bin, "record", *event_args, "-a", "-N", "-b", "-c", str(args.period),
-               "-o", str(data), "--", *workload]
-        subprocess.run(cmd, check=True)
-        verify_perf_matches_vmlinux([data], expected_build_id)
-        count = count_branch_samples(perf_bin, data)
-        require(count >= 1000, f"Only {count} branch-stack samples; repeat with longer workload or smaller period")
-        os.chmod(data, 0o600)
-        if os.environ.get("SUDO_UID") and os.environ.get("SUDO_GID"):
-            os.chown(data, int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
-        os.link(data, out)
-    print(f"PASS: {count} verified branch-stack samples, kernel Build ID {expected_build_id}")
+    # Prove recording, Build ID persistence and branch decoding before spending
+    # minutes on the full mixed workload. A short single-thread syscall loop
+    # is not used as training data.
+    print("Checking live kernel Build ID and short LBR probe before full workload", flush=True)
+    probe_workload = ["python3", "-c",
+                      "import os,time; end=time.monotonic()+6\nwhile time.monotonic()<end: os.stat('/dev/null')"]
+    record_checked(perf_bin, event_args, args.period, out, probe_workload,
+                   expected_build_id, 1, probe=True)
+    record_checked(perf_bin, event_args, args.period, out, workload,
+                   expected_build_id, 1000)
 
 
 def count_branch_samples(perf_bin, path):
@@ -163,8 +214,9 @@ def verify_perf_matches_vmlinux(perf_files, expected_build_id):
     for pf in perf_files:
         buildids = subprocess.check_output([perf_bin, "buildid-list", "-i", str(pf)], text=True)
         recorded_ids = parse_perf_kernel_build_ids(buildids)
-        require(expected_build_id in recorded_ids,
-                f"Profile {pf} kernel Build ID {sorted(recorded_ids)} mismatches training vmlinux {expected_build_id}")
+        require(recorded_ids == {expected_build_id},
+                f"Profile {pf} kernel Build ID {sorted(recorded_ids)} mismatches training vmlinux {expected_build_id}. "
+                f"Inspect exact recorded IDs with: perf buildid-list -i {pf}")
 
 
 def validate_samples(perf_files, expected_build_id):

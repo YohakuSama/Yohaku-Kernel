@@ -101,3 +101,7 @@ podman run --rm --network=none \
 ### 使用 CI 已验收的转换器（避免在笔记本重复编译 LLVM）
 
 先查看 `.github/workflows/pgo-prebuilt.yml` 的指定 main 分支运行。此任务必须完成真实上游 LBR fixture 的 golden 对比与 module-name 转换后才上传镜像。运行成功后，在本地同步相同源码版本并执行 `python3 scripts/import-pgo-converter.py --run <实际成功的运行 ID>`。导入器要求 GitHub CLI、zstd 和 rootless Podman，核对工作流身份、提交历史、源码锁定、容器配方及归档 SHA-256 和镜像 ID；离线检查工具后才写入现有流程的 converter.image。不会覆盖不同的已冻结转换器。之后正常执行 personal-pgo.py，即复用已导入镜像。公共 fixture 只验证转换器功能，不代替真实内核 LBR 采样。若 CI 失败或未完成，导入器停止，不会自动回退到本机重新编译。
+
+### perf 样本 Build ID 校验
+
+采样前先从运行内核的 sysfs Build ID 与训练 ELF 清单进行严格匹配。新版 perf 显式启用传统 Build ID 表（`--no-buildid-mmap --no-no-buildid --buildid-all`），`-N` 只禁止缓存更新。先执行约 6 秒的单线程 syscall 短采样，验证内核 Build ID 和真实 LBR 分支，再执行完整训练。短采样不作为训练数据。任何采样失败均保留私有 `.perf-probe-*` 或 `.perf-record-*` 目录，拒绝发布未通过校验的文件。保持 Secure Boot、SELinux 与 lockdown 不变。

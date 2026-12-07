@@ -32,6 +32,49 @@ class PGOCollectTests(unittest.TestCase):
         )
         self.assertEqual(pgo.parse_perf_kernel_build_ids(perf_out), {bid})
 
+    def test_perf_kernel_aliases_and_strict_identity(self):
+        bid = "a" * 40
+        for name in ("[kernel.kallsyms]", "[kernel.kallsyms]_text",
+                     "[kernel.kallsyms]_stext", "/usr/lib/debug/lib/modules/7.3.8/vmlinux",
+                     "/boot/vmlinux-7.3.8"):
+            self.assertEqual(pgo.parse_perf_kernel_build_ids(f"{bid} {name}\n"), {bid})
+        self.assertEqual(pgo.parse_perf_kernel_build_ids(f"{bid} /lib/modules/nvidia.ko\n"), set())
+        with patch.object(pgo.shutil, "which", return_value="perf"), \
+             patch.object(pgo.subprocess, "check_output", return_value=
+                          f"{bid} [kernel.kallsyms]\n" + "b"*40 + " vmlinux\n"):
+            with self.assertRaises(RuntimeError):
+                pgo.verify_perf_matches_vmlinux([Path("sample")], bid)
+
+    def test_explicit_build_id_table(self):
+        command = pgo.record_command("perf", ["-e", "r00c4:k"], 500009,
+                                     Path("data"), ["sleep", "1"])
+        for flag in ("-N", "--no-buildid-mmap", "--no-no-buildid", "--buildid-all", "-b"):
+            self.assertIn(flag, command)
+        self.assertEqual(command[-3:], ["--", "sleep", "1"])
+
+    def test_running_build_id_cannot_be_replaced_by_uname(self):
+        with patch.object(pgo.subprocess, "check_output", return_value="b"*40+"\n"):
+            with self.assertRaises(RuntimeError):
+                pgo.verify_running_build_id("perf", "a"*40)
+
+    def test_probe_failure_preserves_data_without_publication(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out = root / "accepted.data"
+            def fake_record(command, **kwargs):
+                Path(command[command.index("-o")+1]).write_bytes(b"rejected")
+            with patch.object(pgo.subprocess, "run", side_effect=fake_record), \
+                 patch.object(pgo, "verify_perf_matches_vmlinux", side_effect=RuntimeError("missing ID")), \
+                 patch.dict(pgo.os.environ, {}, clear=True):
+                with self.assertRaises(RuntimeError):
+                    pgo.record_checked("perf", ["-e", "r00c4:k"], 500009, out,
+                                       ["sleep", "1"], "a"*40, 1, probe=True)
+            self.assertFalse(out.exists())
+            saved = list(root.glob(".perf-probe-*/perf.data"))
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(saved[0].read_bytes(), b"rejected")
+            self.assertEqual(saved[0].stat().st_mode & 0o777, 0o600)
+
     def test_verify_train_dir_integrity(self):
         with tempfile.TemporaryDirectory() as d:
             top = Path(d)
