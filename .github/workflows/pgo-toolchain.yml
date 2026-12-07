@@ -45,7 +45,7 @@ jobs:
             cp prepare.py sources.lock.json "$context/"
             cp -a sources "$context/"
           fi
-          docker build -t "yohaku-pgo:$IMAGE" "$context"
+          docker build --progress=plain -f "$context/Containerfile" -t "yohaku-pgo:$IMAGE" "$context" 2>&1 | tee "pgo-$IMAGE-build.log"
       - name: Verify offline tool availability
         env:
           IMAGE: ${{ matrix.image }}
@@ -69,3 +69,11 @@ jobs:
               grep -q propeller_options <<< "$help"
             '
           fi
+      - name: Preserve image build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pgo-build-log-${{ matrix.image }}
+          path: pgo-${{ matrix.image }}-build.log
+          if-no-files-found: ignore
+          retention-days: 7

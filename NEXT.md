@@ -93,3 +93,7 @@ podman run --rm --network=none \
 若需要证明相对性能提升，实验配置必须与同一版本 GCC 候选包及固定的 Fedora 原版回退部署在相同电源模式（AC `performance`）、相同显卡驱动与相同工作负载下执行至少 5 轮 [tools/benchmark-suite.py](tools/benchmark-suite.py) 与实际游戏帧时间测试：
 - 不得出现启动异常、模块验签失败、S3 睡眠唤醒回退或持续温控恶化；
 - 只有在帧时间 `1% low` / `p99`、调度延迟或构建吞吐取得可复现净收益时，方可将对应 PGO 配置纳入日常主力部署。
+
+### 工具链构建失败诊断
+
+镜像编译输出保存在 `dist/personal-pgo/<source-lock-id>/builder-build.log` 或 `converter-build.log`，即使构建失败也不会随临时目录删除。Propeller 编译限定两个并发任务，链接和 TableGen 各限制为一个；独立 ccache 缓存复用成功编译的对象。保留原有构建目录和镜像，不执行全局 Podman 清理。遇到 `ninja: build stopped` 时，以日志中首个 `FAILED:`、`error:` 或内存/空间错误为准，而非最后一行退出状态。CI 使用显式 Containerfile 路径并保存失败日志。

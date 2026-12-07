@@ -107,7 +107,19 @@ def ensure_image(state, name, dockerfile, builder=False):
                 shutil.copyfile(ROOT / name2, context / name2)
             shutil.copytree(ROOT / "sources", context / "sources")
         iidfile = context / "iid"
-        run("podman", "build", "--layers", "--iidfile", iidfile, context)
+        log = state / (name + "-build.log")
+        # Keep the actual compiler failure across temporary context cleanup.
+        command = ["podman", "build", "--layers", "-f", str(context / "Containerfile"),
+                   "--iidfile", str(iidfile), str(context)]
+        with log.open("w", encoding="utf-8") as output:
+            with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, errors="replace") as process:
+                for line in process.stdout:
+                    output.write(line)
+                    output.flush()
+                    print(line, end="", flush=True)
+                status = process.wait()
+        require(status == 0, f"{name} image build failed; complete output: {log}")
         iid = iidfile.read_text().strip()
         require(re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", iid), "Invalid built image ID")
         marker.write_text(iid + "\n")
