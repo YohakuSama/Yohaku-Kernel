@@ -113,3 +113,7 @@ podman run --rm --network=none \
 ### 修正 Propeller 训练版本名
 
 Linux UTS_RELEASE 上限为 64 字节。旧 `7.3.8-2.yohaku.lto.propeller.train.pgo<16hex>.fc45.x86_64` 实际为 66 字节；改用 `.lto.prop.train.pgo<16hex>` 后为 61 字节。最终 `.lto.propeller.pgo<16hex>` 保持 60 字节。RPM 包族名、16 位 profile identity、内核源码锁与优化选项均保持不变。`--resume-build` 仅在原 spec 与新 spec 除该 Release 字段之外完全一致时，备份旧 spec 并迁移该字段；之后依照 Kbuild 依赖正常更新版本头并继续编译。全部六种配方均在生成和实际 RPM 展开阶段检查 64 字节限制，拒绝未来超长版本名。
+
+### 实时构建进度
+
+个人工作流每30秒显示构建阶段、已用时间、日志最近活动和已发现的目标数量。若本地仍保留同源码锁、相近内核配置的成功构建树，则按 Kbuild 对象覆盖率估算当前编译子阶段进度及剩余时间；此值不包含链接、RPM 打包或部署时间，旧对象也存在重新编译的情况。缺少参照时只显示实测计数，不伪造百分比。另一个终端执行 `python3 tools/build_progress.py --root "$PWD"` 即可查看现有构建日志，不会修改构建状态。Ctrl+C 只停止监控。

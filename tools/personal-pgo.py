@@ -143,16 +143,34 @@ def ensure_mirror(state):
     return mirror
 
 
-def run_logged(command, log):
+def run_logged(command, log, show_progress=False):
     # Use exclusive creation so no failed compiler log is overwritten.
     with log.open("x", encoding="utf-8") as output:
-        with subprocess.Popen([str(a) for a in command], cwd=ROOT, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True, errors="replace") as process:
-            for line in process.stdout:
-                output.write(line)
-                output.flush()
-                print(line, end="", flush=True)
-            status = process.wait()
+        # Monitoring is optional, read-only and never controls the build.
+        import threading
+        stop = threading.Event()
+        watcher = None
+        if show_progress:
+            def watch():
+                try:
+                    from build_progress import monitor
+                    monitor(log, ROOT, log.parent, interval=30, stop=stop)
+                except (OSError, ValueError) as exc:
+                    print(f"Progress display unavailable: {exc}", flush=True)
+            watcher = threading.Thread(target=watch, daemon=True)
+            watcher.start()
+        try:
+            with subprocess.Popen([str(a) for a in command], cwd=ROOT, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, errors="replace") as process:
+                for line in process.stdout:
+                    output.write(line)
+                    output.flush()
+                    print(line, end="", flush=True)
+                status = process.wait()
+        finally:
+            stop.set()
+            if watcher is not None:
+                watcher.join(timeout=1)
     require(status == 0, f"Kernel build failed; complete compiler output: {log}")
 
 
@@ -168,7 +186,7 @@ def image_run(image, *args, mirror=None, resume=False, log=None, jobs=12):
     if log is None:
         run(*command)
     else:
-        run_logged(command, log)
+        run_logged(command, log, show_progress=True)
 
 
 def toolchain(image):
@@ -229,6 +247,7 @@ def stage(state, candidate, current, configure):
     kver = (candidate / "pgo-kernel-release.txt").read_text().strip()
     marker = state / (kver + "." + current["checksum"] + ".bundle")
     configure_args = ["--configure-nvidia-testing"] if configure else []
+    print("[Yohaku] Preparing and signing kernel, NVIDIA and Legion packages", flush=True)
     run("sudo", "bash", TOOLS / "install-updater.sh")
     if marker.is_file():
         bundle = marker.read_text().strip()
@@ -249,6 +268,7 @@ def stage(state, candidate, current, configure):
         require(bundle and bundle.startswith("/var/lib/yohaku-update/candidate-") and bundle.endswith("/bundle"),
                 "Missing verified bundle path")
         marker.write_text(bundle + "\n")
+    print("[Yohaku] Staging signed Atomic deployment", flush=True)
     run("sudo", "yohaku-update", "--bundle", bundle, "--stage", *configure_args)
     print("Pending deployment verified:", kver, flush=True)
     print("Reboot manually, then run this same command again.", flush=True)
@@ -336,6 +356,9 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         current = booted()
         step = step_for(platform.release())
+        phase = {"start": "1/4 Prepare AutoFDO training kernel", "afdo": "2/4 AutoFDO / Propeller training kernel",
+                 "propeller": "3/4 Propeller / final optimized kernel", "accept": "4/4 Final acceptance"}[step]
+        print("[Yohaku] Workflow stage " + phase, flush=True)
         afdo = state / "yohaku.afdo"
         cc = state / "yohaku_cc_profile.txt"
         ld = state / "yohaku_ld_profile.txt"
