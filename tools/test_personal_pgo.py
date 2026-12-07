@@ -58,3 +58,17 @@ class PersonalWorkflowTests(unittest.TestCase):
             personal.image_run("sha256:fixture", "bash", "build.sh",
                                mirror=Path("/tmp/mirror"), resume=True, jobs=8)
             self.assertIn("YOHAKU_JOBS=8", run.call_args.args)
+
+    def test_existing_final_bundle_uses_cache_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            candidate = state / "final"
+            candidate.mkdir()
+            kver = "7.3.8-2.yohaku.lto.propeller.pgo0123456789abcdef.fc45.x86_64"
+            (candidate / "pgo-kernel-release.txt").write_text(kver + "\n")
+            bundle = "/var/lib/yohaku-update/candidate-test/bundle"
+            (state / (kver + ".booted.bundle")).write_text(bundle + "\n")
+            with patch.object(personal, "run") as run:
+                personal.stage(state, candidate, {"checksum": "booted"}, False)
+                self.assertEqual(run.call_args.args, ("sudo", "yohaku-update", "--bundle",
+                                                       bundle, "--stage", "--cache-only"))

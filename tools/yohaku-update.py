@@ -432,14 +432,19 @@ def prepare_driver_image(context, base, kver, old, evr, kmod_evr):
         (context / "Containerfile").write_text(
             f"FROM {prior}\n"
             "COPY kernel-devel.rpm /tmp/kernel-devel.rpm\n"
-            "RUN rpm -i --replacepkgs /tmp/kernel-devel.rpm && rm /tmp/kernel-devel.rpm\n"
+            # Fedora 45 requires a verified RPM signature by default. This
+            # single locally built RPM already passed candidate() SHA256 and
+            # RPM digest checks; never weaken repository or host policies.
+            "RUN rpm -K --nosignature /tmp/kernel-devel.rpm && "
+            "rpm -i --replacepkgs --nosignature /tmp/kernel-devel.rpm && rm /tmp/kernel-devel.rpm\n"
         )
         try:
             run("podman", "build", "--layers", "--pull=never", "--network=none",
                 "-t", image, context)
-        except subprocess.CalledProcessError:
-            print("Offline devel installation failed; trying other local image or cached online dependencies.", flush=True)
-            continue
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError("Offline kernel-devel installation failed in verified local driver image; "
+                               "stopping without downloading dependencies again. "
+                               "Review the RPM error above.") from exc
         return image
 
     # No compatible local image. Keep the common dependency layer independent
@@ -483,7 +488,10 @@ def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_sour
     legion_info = None
     if include_legion:
         legion_info = stage_legion_archive(input_dir / "legion-source.tar", legion_source)
-    shutil.copyfile(input_dir / (base + "-devel-" + kver + ".rpm"), context / "kernel-devel.rpm")
+    devel = input_dir / (base + "-devel-" + kver + ".rpm")
+    copied_devel = context / "kernel-devel.rpm"
+    shutil.copyfile(devel, copied_devel)
+    require(sha(copied_devel) == sha(devel), "Copied kernel-devel digest mismatch")
     image = prepare_driver_image(context, base, kver, old, evr, kmod_evr)
     require(
         booted_deployment(require_clean_pending=False)["checksum"] == initial["checksum"],

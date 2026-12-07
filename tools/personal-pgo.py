@@ -268,8 +268,15 @@ def stage(state, candidate, current, configure):
         require(bundle and bundle.startswith("/var/lib/yohaku-update/candidate-") and bundle.endswith("/bundle"),
                 "Missing verified bundle path")
         marker.write_text(bundle + "\n")
-    print("[Yohaku] Staging signed Atomic deployment", flush=True)
-    run("sudo", "yohaku-update", "--bundle", bundle, "--stage", *configure_args)
+    args = ["sudo", "yohaku-update", "--bundle", bundle, "--stage", *configure_args]
+    # Personal PGO keeps the installed NVIDIA userspace EVR. Once perf is
+    # present (or the candidate is final), no new network package is intended.
+    # Preserve the verified bundle marker if cache-only resolution fails.
+    if ".train." not in kver or shutil.which("perf"):
+        args.append("--cache-only")
+    print("[Yohaku] Staging signed Atomic deployment" +
+          (" (cache-only)" if "--cache-only" in args else ""), flush=True)
+    run(*args)
     print("Pending deployment verified:", kver, flush=True)
     print("Reboot manually, then run this same command again.", flush=True)
 

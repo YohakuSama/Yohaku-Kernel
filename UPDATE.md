@@ -129,3 +129,5 @@ sudo yohaku-update --bundle /var/lib/yohaku-update/candidate-XXXX/bundle --confi
 升级时优先检查当前或目标内核对应的本地驱动构建镜像：Fedora 45 x86_64、精确 NVIDIA/akmod EVR、源码 SRPM、必要工具链和一致的 ZSTD 版本必须通过检查。复用时在断网容器中仅安装经过校验的新 kernel-devel RPM。无法复用才联网构建，公共依赖层位于 COPY kernel-devel.rpm 前，DNF 下载缓存保留在 root 专用的 `/var/lib/yohaku-update/driver-dnf-cache`。驱动仍按新内核重新编译，独立签名和所有原有校验不变。
 
 若已安装精确匹配的 NVIDIA 主驱动与 CUDA RPM，则省略显式元数据刷新及远程可用性查询。对于已生成的签名 bundle，`sudo yohaku-update --bundle /var/lib/yohaku-update/candidate-.../bundle --stage --cache-only` 使用 rpm-ostree 缓存模式进行完整 dry-run 与部署。缓存不足时由 rpm-ostree 报错，不自动改为在线安装；可移除 `--cache-only` 重试。缓存模式不保证所有 rpm-ostree 版本完全不联网。签名、部署来源及待启动部署的验证均保持不变。
+
+Fedora 45 本地未签名 kernel-devel 在断网构建容器内先验证 RPM digest，再仅对该 RPM 使用 `rpm -i --replacepkgs --nosignature`；主机及远程仓库签名策略、EFI 与驱动签名验证保持不变。已验证依赖镜像的离线安装失败时直接停止，禁止自动回退联网下载。个人 PGO 流程在 perf 已安装或候选为最终内核时自动使用缓存部署，失败时保留签名 bundle 供重试。

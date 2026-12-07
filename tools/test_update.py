@@ -299,8 +299,21 @@ class BundleTests(unittest.TestCase):
                 self.assertIn("--network=none", run.call_args.args)
                 self.assertIn("--pull=never", run.call_args.args)
                 recipe = (context / "Containerfile").read_text()
-                self.assertIn("rpm -i --replacepkgs", recipe)
+                self.assertIn("rpm -K --nosignature /tmp/kernel-devel.rpm", recipe)
+                self.assertIn("rpm -i --replacepkgs --nosignature /tmp/kernel-devel.rpm", recipe)
+                self.assertNotIn("--nodigest", recipe)
                 self.assertNotIn("dnf", recipe)
+
+    def test_verified_driver_image_failure_never_falls_back_online(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            context = Path(tmp)
+            with patch.object(update, "compatible_driver_image", return_value="sha256:" + "a" * 64), \
+                 patch.object(update, "run", side_effect=subprocess.CalledProcessError(1, ["podman", "build"])) as run:
+                with self.assertRaisesRegex(RuntimeError, "stopping without downloading"):
+                    update.prepare_driver_image(context, "kernel-yohaku-propeller-lto",
+                                                "new", "old", "3:620.85.02-1.fc45", "3:620.85.02-2.fc45")
+                self.assertEqual(run.call_count, 1)
+                self.assertIn("--network=none", run.call_args.args)
 
     def test_driver_image_rejects_incompatible_packages(self):
         with patch.object(update, "run", side_effect=["sha256:" + "a" * 64,
