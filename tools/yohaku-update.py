@@ -616,17 +616,42 @@ def plan_requests(initial, evr, current_driver, include_legion=False):
     return old, new_drivers
 
 
-def stage(bundle, initial):
+def exact_userspace_installed(evr):
+    try:
+        return all(run("rpm", "-q", "--qf", "%{EPOCH}:%{VERSION}-%{RELEASE}",
+                       name + ".x86_64", capture=True).strip() == evr
+                   for name in (DRIVER, CUDA))
+    except subprocess.CalledProcessError:
+        return False
+
+
+def stage_args(old, files, drivers, needs_perf=False, cache_only=False):
+    additions = [*files, *drivers]
+    if needs_perf:
+        additions.append("perf")
+    if cache_only:
+        # The install subcommand supports both --uninstall and --cache-only.
+        args = ["rpm-ostree", "install", "--cache-only"]
+        for name in old:
+            args += ["--uninstall", name]
+        return [*args, *additions]
+    args = ["rpm-ostree", "uninstall", *old]
+    for item in additions:
+        args += ["--install", item]
+    return args
+
+
+def stage(bundle, initial, cache_only=False):
     info, files, expected = load_bundle(bundle)
     require(deployment()["checksum"] == initial["checksum"] == info["origin"], "Booted deployment changed")
     include_legion = bool(info.get("legion"))
     old, drivers = plan_requests(initial, info["driver"], installed_driver(), include_legion=include_legion)
     require(info["kernel"] != run("uname", "-r", capture=True).strip(), "Already running this kernel")
-    args = ["rpm-ostree", "uninstall", *old]
-    for p in [*files, *drivers]:
-        args += ["--install", p]
-    if ".train." in info["kernel"] and not shutil.which("perf"):
-        args += ["--install", "perf"]
+    needs_perf = ".train." in info["kernel"] and not shutil.which("perf")
+    if cache_only:
+        require(not drivers and exact_userspace_installed(info["driver"]) and not needs_perf,
+                "Cache-only staging requires both exact NVIDIA userspace RPMs and any required perf already installed")
+    args = stage_args(old, files, drivers, needs_perf, cache_only)
     print("Checking the exact rpm-ostree transaction before staging.", flush=True)
     run(*args, "--dry-run")
     require(deployment()["checksum"] == initial["checksum"], "Deployment changed during dry run")
@@ -672,6 +697,7 @@ def main():
     ap.add_argument("--legion-source", type=Path, help="Local LenovoLegionLinux git checkout")
     ap.add_argument("--no-legion", action="store_true", help="Omit LenovoLegionLinux kmod from bundle")
     ap.add_argument("--stage", action="store_true", help="Explicitly create a pending deployment")
+    ap.add_argument("--cache-only", action="store_true", help="Stage an existing verified bundle using cached RPMs and metadata; no explicit refresh or availability query")
     ap.add_argument("--configure-nvidia-testing", action="store_true",
                     help="Explicit opt-in: add a GPG-checked NVIDIA-only RPM Fusion testing repo")
     args = ap.parse_args()
@@ -680,6 +706,8 @@ def main():
         or (args.stage and args.driver is None and args.kmod is None and args.legion_source is None and not args.no_legion),
         "Use --bundle with --stage only",
     )
+    require(not args.cache_only or (args.bundle is not None and args.stage),
+            "--cache-only requires --bundle --stage")
     require(not (args.no_legion and args.legion_source is not None), "Cannot combine --no-legion and --legion-source")
     os.environ["LC_ALL"] = "C"
     require(os.geteuid() == 0, "Run with sudo")
@@ -693,12 +721,16 @@ def main():
         if args.configure_nvidia_testing:
             path = configure_testing()
             print("Scoped NVIDIA repository:", path, flush=True)
-            run("rpm-ostree", "refresh-md")
         if args.candidate:
             evr = check_driver_evr(args.driver or installed_driver())
             kmod_evr = check_driver_evr(args.kmod or evr)
             require(evr.rsplit("-", 1)[0] == kmod_evr.rsplit("-", 1)[0], "NVIDIA driver and Open module versions differ")
-            check_available(evr, run, STATE)
+            if not exact_userspace_installed(evr):
+                if args.configure_nvidia_testing:
+                    run("rpm-ostree", "refresh-md")
+                check_available(evr, run, STATE)
+            else:
+                print("PASS: exact NVIDIA userspace already installed; no availability refresh", flush=True)
             bundle = make_bundle(
                 args.candidate.resolve(),
                 evr,
@@ -711,9 +743,17 @@ def main():
             bundle = args.bundle.resolve()
             info, _, _ = load_bundle(bundle)
             require(info["origin"] == initial["checksum"], "Bundle belongs to a different booted deployment")
-            check_available(info["driver"], run, STATE)
+            if args.cache_only:
+                require(exact_userspace_installed(info["driver"]),
+                        "Cache-only staging requires exact installed NVIDIA userspace")
+            elif not exact_userspace_installed(info["driver"]):
+                if args.configure_nvidia_testing:
+                    run("rpm-ostree", "refresh-md")
+                check_available(info["driver"], run, STATE)
+            else:
+                print("PASS: exact NVIDIA userspace already installed; no availability refresh", flush=True)
         if args.stage:
-            stage(bundle, initial)
+            stage(bundle, initial, cache_only=args.cache_only)
         else:
             print("No host deployment changed. Stage separately with sudo yohaku-update --bundle", bundle, "--stage")
 

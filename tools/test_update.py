@@ -267,6 +267,25 @@ class BundleTests(unittest.TestCase):
             self.assertIn("LICENSE", names)
             self.assertNotIn("kernel_module/legion-laptop.ko", names)
 
+    def test_cache_only_stage_arguments(self):
+        args = update.stage_args(["old-kernel", "old-kmod"], ["/bundle/new.rpm"], [], cache_only=True)
+        self.assertEqual(args, ["rpm-ostree", "install", "--cache-only", "--uninstall",
+                                "old-kernel", "--uninstall", "old-kmod", "/bundle/new.rpm"])
+        self.assertEqual(update.stage_args(["old"], ["/bundle/new.rpm"], ["driver"], True),
+                         ["rpm-ostree", "uninstall", "old", "--install", "/bundle/new.rpm",
+                          "--install", "driver", "--install", "perf"])
+
+    def test_exact_userspace_checks_both_packages(self):
+        evr = "3:620.85.02-1.fc45"
+        with patch.object(update, "run", side_effect=[evr, evr]) as run:
+            self.assertTrue(update.exact_userspace_installed(evr))
+            self.assertEqual(run.call_count, 2)
+            self.assertIn(update.CUDA + ".x86_64", run.call_args.args)
+        with patch.object(update, "run", side_effect=[evr, "3:620.85.02-2.fc45"]):
+            self.assertFalse(update.exact_userspace_installed(evr))
+        with patch.object(update, "run", side_effect=subprocess.CalledProcessError(1, ["rpm", "-q"])):
+            self.assertFalse(update.exact_userspace_installed(evr))
+
     def test_driver_image_reuses_previous_toolchain_offline(self):
         old = "7.3.8-2.yohaku.lto.afdo.train.fc45.x86_64"
         new = "7.3.8-2.yohaku.lto.prop.train.pgo0123456789abcdef.fc45.x86_64"
