@@ -108,3 +108,18 @@ python3 tools/benchmark-suite.py --repeats 5 --output ./benchmark-$(uname -r).js
 - 重启后回退至上一固定部署：`sudo rpm-ostree rollback`（或在启动管理器中选择已 Pin 的历史部署，切勿关闭 Secure Boot）。
 
 首次安装限制：更新器要求当前已启动 Yohaku 内核、NVIDIA Open 驱动以及已注册的本地 MOK。尚未支持从 Fedora 原版内核自动迁移。候选 RPM 必须来自经审核的本地构建或可信 CI；SHA256SUMS 仅用于完整性检查，不证明发布者身份。新三阶段签名链需在目标机器完整验收后才视为生产可用。
+
+## NVIDIA 版本预检与旧签名包恢复
+
+更新器在构建前及复用 bundle 时查询宿主机 RPM Fusion 定义中的精确 NVIDIA 用户态版本，实际部署前还执行完整 `rpm-ostree --dry-run`。Fedora 45 repo 配置从 `/etc/yum.repos.d`、`/etc/distro.repos.d`、`/usr/share/dnf5/repos.d` 发现，不依赖固定文件名。宿主机没有 DNF5 时使用隔离 Fedora 容器查询复制的 RPM Fusion 定义。完整依赖是否可解仍以 rpm-ostree 预演为准。
+
+测试源是明确选择，默认不修改系统软件源。如精确版本只在 RPM Fusion testing 中提供，使用 `--configure-nvidia-testing`，只创建独立 `yohaku-nvidia-updates-testing.repo`，仅允许 NVIDIA 包并保留 GPG 校验。移除该文件即禁用这个独立源，不影响原 repo。之后其他 rpm-ostree 更新也能解析锁定的 NVIDIA 请求。不要在未换到可用稳定版本前移除唯一提供当前 NVIDIA 版本的 repo。
+
+已完成签名但部署失败时，使用：
+
+```bash
+sudo bash tools/install-updater.sh
+sudo yohaku-update --bundle /var/lib/yohaku-update/candidate-XXXX/bundle --configure-nvidia-testing --stage
+```
+
+将路径换成实际输出的 bundle。旧 bundle 仅在来源部署 checksum 未改变且全部校验通过时复用，不需要再次编译外置驱动。

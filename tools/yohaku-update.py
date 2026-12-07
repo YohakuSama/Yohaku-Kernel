@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from sign_payloads import copy_unsigned_payloads, payload_names
+from nvidia_repo import check_available, configure_testing
 
 TOOLS = Path(__file__).resolve().parent
 LOCK_PATH = (
@@ -561,10 +562,15 @@ def stage(bundle, initial):
     include_legion = bool(info.get("legion"))
     old, drivers = plan_requests(initial, info["driver"], installed_driver(), include_legion=include_legion)
     require(info["kernel"] != run("uname", "-r", capture=True).strip(), "Already running this kernel")
-    run("ostree", "admin", "pin", "0")
     args = ["rpm-ostree", "uninstall", *old]
     for p in [*files, *drivers]:
         args += ["--install", p]
+    if ".train." in info["kernel"] and not shutil.which("perf"):
+        args += ["--install", "perf"]
+    print("Checking the exact rpm-ostree transaction before staging.", flush=True)
+    run(*args, "--dry-run")
+    require(deployment()["checksum"] == initial["checksum"], "Deployment changed during dry run")
+    run("ostree", "admin", "pin", "0")
     print("Staging one transaction; no reboot will be performed.", flush=True)
     run(*args)
     try:
@@ -579,6 +585,8 @@ def stage(bundle, initial):
         require(expected <= installed, "Pending package list does not match verified bundle")
         for name in (DRIVER, CUDA):
             require(name + "-" + info["driver"] + ".x86_64" in installed, "Wrong NVIDIA userspace version")
+        if ".train." in info["kernel"]:
+            require(any(re.match(r"perf-\d", p) for p in installed), "Training deployment lacks perf")
         for p in installed:
             require(not p.startswith("akmod-nvidia-"), "Unexpected akmod in new deployment")
             if p.startswith("kmod-nvidia-"):
@@ -604,6 +612,8 @@ def main():
     ap.add_argument("--legion-source", type=Path, help="Local LenovoLegionLinux git checkout")
     ap.add_argument("--no-legion", action="store_true", help="Omit LenovoLegionLinux kmod from bundle")
     ap.add_argument("--stage", action="store_true", help="Explicitly create a pending deployment")
+    ap.add_argument("--configure-nvidia-testing", action="store_true",
+                    help="Explicit opt-in: add a GPG-checked NVIDIA-only RPM Fusion testing repo")
     args = ap.parse_args()
     require(
         args.bundle is None
@@ -620,10 +630,15 @@ def main():
     with (STATE / "lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         initial = preflight(require_clean_pending=args.stage)
+        if args.configure_nvidia_testing:
+            path = configure_testing()
+            print("Scoped NVIDIA repository:", path, flush=True)
+            run("rpm-ostree", "refresh-md")
         if args.candidate:
             evr = check_driver_evr(args.driver or installed_driver())
             kmod_evr = check_driver_evr(args.kmod or evr)
             require(evr.rsplit("-", 1)[0] == kmod_evr.rsplit("-", 1)[0], "NVIDIA driver and Open module versions differ")
+            check_available(evr, run, STATE)
             bundle = make_bundle(
                 args.candidate.resolve(),
                 evr,
@@ -634,6 +649,9 @@ def main():
             )
         else:
             bundle = args.bundle.resolve()
+            info, _, _ = load_bundle(bundle)
+            require(info["origin"] == initial["checksum"], "Bundle belongs to a different booted deployment")
+            check_available(info["driver"], run, STATE)
         if args.stage:
             stage(bundle, initial)
         else:
@@ -641,4 +659,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"Yohaku update stopped: {exc}")

@@ -68,3 +68,7 @@ podman run --rm -v "$PWD:/work:Z" -w /work registry.fedoraproject.org/fedora:45 
 本项目针对 Fedora Kinoite 45、x86_64 Zen 4、Lenovo Legion Pro 5 2023 和 NVIDIA Open 驱动环境开发。其他 CPU、发行版、显卡和设备未经验证。GCC 为默认候选，ThinLTO、AutoFDO 和 Propeller 仍为实验配置。当前更新器仅支持已安装 Yohaku 内核且满足 UPDATE.md 前置条件的系统，不能用于 Fedora 原版内核的首次自动安装。首次安装须独立准备已签名的完整内核及驱动包、保留原系统回退部署；在首次安装流程通过验收前不提供通用安装命令。
 
 公开源码不代表正式发布。只有当前提交的 CI 完整构建通过、目标设备签名部署及重启验收完成后，才创建正式版本标签和 Release。CI 候选 RPM 为未进行用户 MOK 签名的构建产物，禁止直接当作已验收的安装包使用。性能数据与验证边界见 EVIDENCE.md。
+
+## 个人最终优化与实机验收
+
+当前个人主力候选计划为 Zen 4 + ThinLTO + AutoFDO + Propeller。GCC 保留为稳定回退，最终优化版本须由本机真实 LBR 采样生成，不能在公共 CI 中伪造或上传用户的采样数据。参见 [NEXT.md](NEXT.md) 的 `tools/personal-pgo.py` 三次启动流程及 `tools/release-check.py` 单次完整性验收。未取得本机通过报告前，状态仍为发布候选。

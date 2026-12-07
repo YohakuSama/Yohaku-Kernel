@@ -12,6 +12,8 @@ import ctypes
 import hashlib
 import json
 import math
+import mmap
+import socket
 import multiprocessing as mp
 import os
 import platform
@@ -149,50 +151,88 @@ def collect_system_profile():
 
 
 # --- 1. Pipe Ping-Pong Context Switch Latency (Intra-CCD vs Cross-CCD) ---
-def _pong_worker(cpu_id, rfd, wfd, hops):
+def parse_cpu_list(value):
+    cpus = set()
+    for part in value.strip().split(","):
+        bounds = part.split("-")
+        cpus.update(range(int(bounds[0]), int(bounds[-1]) + 1))
+    return cpus
+
+
+def discover_topology(root=Path("/sys/devices/system/cpu"), allowed=None):
+    allowed = set(os.sched_getaffinity(0) if allowed is None else allowed)
+    groups = set()
+    for cpu in sorted(allowed):
+        for entry in (root / f"cpu{cpu}/cache").glob("index*"):
+            if read_text_opt(entry / "level") == "3" and read_text_opt(entry / "type") == "Unified":
+                group = tuple(sorted(parse_cpu_list((entry / "shared_cpu_list").read_text()) & allowed))
+                if group:
+                    groups.add(group)
+    ordered = sorted(groups)
+    intra = None
+    for group in ordered:
+        for first in group:
+            siblings = parse_cpu_list((root / f"cpu{first}/topology/thread_siblings_list").read_text())
+            other = next((c for c in group if c not in siblings), None)
+            if other is not None:
+                intra = (first, other)
+                break
+        if intra:
+            break
+    if intra is None:
+        raise RuntimeError("No two separate cores sharing one L3 cache")
+    inter = next(((intra[0], g[0]) for g in ordered if intra[0] not in g), None)
+    return {"allowed_cpus": sorted(allowed), "l3_groups": ordered, "intra_pair": intra, "inter_pair": inter}
+
+
+def _pong_worker(cpu_id, conn, peer, hops):
+    peer.close()
     try:
         os.sched_setaffinity(0, {cpu_id})
-    except OSError:
-        pass
-    payload = b"x"
-    for _ in range(hops):
-        os.read(rfd, 1)
-        os.write(wfd, payload)
-    os.close(rfd)
-    os.close(wfd)
+        if os.sched_getaffinity(0) != {cpu_id}:
+            raise RuntimeError("Worker CPU affinity not applied")
+        conn.settimeout(10)
+        for _ in range(hops):
+            if conn.recv(1) != b"x":
+                raise RuntimeError("Ping-pong peer closed")
+            conn.sendall(b"x")
+    finally:
+        conn.close()
 
 
 def bench_pipe_pingpong(cpu_a, cpu_b, hops=25000):
-    p1_r, p1_w = os.pipe()
-    p2_r, p2_w = os.pipe()
+    parent, child = socket.socketpair()
     orig_aff = os.sched_getaffinity(0)
-    proc = FORK_CTX.Process(target=_pong_worker, args=(cpu_b, p1_r, p2_w, hops))
+    proc = FORK_CTX.Process(target=_pong_worker, args=(cpu_b, child, parent, hops))
     proc.start()
-    os.close(p1_r)
-    os.close(p2_w)
+    child.close()
     try:
-        try:
-            os.sched_setaffinity(0, {cpu_a})
-        except OSError:
-            pass
-        payload = b"x"
-        # Warmup
-        for _ in range(500):
-            os.write(p1_w, payload)
-            os.read(p2_r, 1)
-        remaining = hops - 500
+        parent.settimeout(10)
+        os.sched_setaffinity(0, {cpu_a})
+        if os.sched_getaffinity(0) != {cpu_a}:
+            raise RuntimeError("Parent CPU affinity not applied")
+
+        def exchange(count):
+            for _ in range(count):
+                parent.sendall(b"x")
+                if parent.recv(1) != b"x":
+                    raise RuntimeError("Ping-pong worker failed")
+
+        warmup = min(500, hops // 2)
+        exchange(warmup)
         t0 = time.perf_counter_ns()
-        for _ in range(remaining):
-            os.write(p1_w, payload)
-            os.read(p2_r, 1)
+        exchange(hops - warmup)
         t1 = time.perf_counter_ns()
+        proc.join(timeout=10)
+        if proc.exitcode != 0:
+            raise RuntimeError("Ping-pong worker did not exit cleanly")
     finally:
         os.sched_setaffinity(0, orig_aff)
-        os.close(p1_w)
-        os.close(p2_r)
-        proc.join()
-    # Each round-trip = 2 context switches / wakeups
-    return ((t1 - t0) / 1000.0) / (remaining * 2.0)
+        parent.close()
+        if proc.is_alive():
+            proc.terminate()
+            proc.join()
+    return ((t1 - t0) / 1000.0) / ((hops - warmup) * 2.0)
 
 
 # --- 2. Desktop Interactive Wakeup Jitter under Heavy CPU Load ---
@@ -284,13 +324,38 @@ def bench_storage_io(work_dir):
         while fh.read(4 * 1024 * 1024):
             pass
     read_s = time.perf_counter() - t0
+    # Cached reads and direct reads are separate measurements. Never drop
+    # the host page cache or touch a raw block device.
+    direct_read = None
+    direct_error = None
+    try:
+        fd = os.open(fseq, os.O_RDONLY | os.O_DIRECT)
+        try:
+            with mmap.mmap(-1, 4 * 1024 * 1024) as aligned:
+                count = 0
+                t0 = time.perf_counter()
+                while True:
+                    size = os.readv(fd, [aligned])
+                    if not size:
+                        break
+                    count += size
+                elapsed = time.perf_counter() - t0
+                if count != total_mib * 1024 * 1024:
+                    raise RuntimeError("Short direct read")
+                direct_read = round(total_mib / elapsed, 2)
+        finally:
+            os.close(fd)
+    except (OSError, AttributeError, RuntimeError) as exc:
+        direct_error = str(exc)
     fseq.unlink(missing_ok=True)
     s_lats = sorted(sync_lats_us)
     return {
         "fdatasync_4k_p50_us": round(percentile(s_lats, 50), 2),
         "fdatasync_4k_p99_us": round(percentile(s_lats, 99), 2),
         "seq_write_mib_s": round(total_mib / write_s, 2),
-        "seq_read_mib_s": round(total_mib / read_s, 2),
+        "cached_read_mib_s": round(total_mib / read_s, 2),
+        "direct_read_mib_s": direct_read,
+        "direct_read_error": direct_error,
     }
 
 
@@ -423,13 +488,21 @@ def bench_gpu_egl_frametimes(width=2560, height=1600, frames=240, cpu_load_worke
     if chosen_dpy is None:
         return {"supported": False, "reason": "Could not create surfaceless EGL context"}
 
-    egl.eglMakeCurrent(chosen_dpy, None, None, chosen_ctx)
+    if "NVIDIA" not in renderer_name:
+        egl.eglMakeCurrent(chosen_dpy, None, None, None)
+        egl.eglDestroyContext(chosen_dpy, chosen_ctx)
+        egl.eglTerminate(chosen_dpy)
+        return {"supported": False, "reason": "NVIDIA renderer not selected: " + renderer_name}
+    if not egl.eglMakeCurrent(chosen_dpy, None, None, chosen_ctx):
+        raise RuntimeError("Cannot activate NVIDIA EGL context")
 
     # Setup 2560x1600 RGBA8 FBO + heavy raymarch/fractal fragment shader
     tex = ctypes.c_uint(0)
     fbo = ctypes.c_uint(0)
     gl.glGenTextures(1, ctypes.byref(tex))
     gl.glBindTexture(0x0DE1, tex.value)
+    gl.glTexParameteri(0x0DE1, 0x2801, 0x2600)
+    gl.glTexParameteri(0x0DE1, 0x2800, 0x2600)
     gl.glTexImage2D.argtypes = [
         ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p,
@@ -438,6 +511,9 @@ def bench_gpu_egl_frametimes(width=2560, height=1600, frames=240, cpu_load_worke
     gl.glGenFramebuffers(1, ctypes.byref(fbo))
     gl.glBindFramebuffer(0x8D40, fbo.value)
     gl.glFramebufferTexture2D(0x8D40, 0x8CE0, 0x0DE1, tex.value, 0)
+    gl.glCheckFramebufferStatus.restype = ctypes.c_uint
+    if gl.glCheckFramebufferStatus(0x8D40) != 0x8CD5:
+        raise RuntimeError("Incomplete GPU framebuffer")
     gl.glViewport(0, 0, width, height)
 
     vs_src = b"""#version 300 es
@@ -449,13 +525,15 @@ def bench_gpu_egl_frametimes(width=2560, height=1600, frames=240, cpu_load_worke
     fs_src = b"""#version 300 es
     precision highp float;
     uniform float u_time;
+    uniform vec2 u_resolution;
     out vec4 fragColor;
     void main() {
-        vec2 uv = (gl_FragCoord.xy - vec2(1280.0, 800.0)) / 800.0;
+        vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution) / (0.5 * u_resolution.y);
         vec2 c = uv * 0.85 + vec2(-0.45 + 0.05 * cos(u_time), 0.12 * sin(u_time));
         vec2 z = c;
         float acc = 0.0;
         for (int i = 0; i < 96; i++) {
+            z = clamp(z, vec2(-8.0), vec2(8.0));
             z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c;
             acc += exp(-dot(z, z) * 0.25);
         }
@@ -469,6 +547,8 @@ def bench_gpu_egl_frametimes(width=2560, height=1600, frames=240, cpu_load_worke
     gl.glGetUniformLocation.argtypes = [ctypes.c_uint, ctypes.c_char_p]
     gl.glGetUniformLocation.restype = ctypes.c_int
     gl.glUniform1f.argtypes = [ctypes.c_int, ctypes.c_float]
+    gl.glUniform2f.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_float]
+    gl.glGetError.restype = ctypes.c_uint
 
     def compile_shader(stype, source):
         sh = gl.glCreateShader(stype)
@@ -487,8 +567,16 @@ def bench_gpu_egl_frametimes(width=2560, height=1600, frames=240, cpu_load_worke
     gl.glAttachShader(prog, vs)
     gl.glAttachShader(prog, fs)
     gl.glLinkProgram(prog)
+    linked = ctypes.c_int(0)
+    gl.glGetProgramiv(prog, 0x8B82, ctypes.byref(linked))
+    if not linked.value:
+        raise RuntimeError("GLSL program link failed")
     gl.glUseProgram(prog)
     u_time = gl.glGetUniformLocation(prog, b"u_time")
+    u_resolution = gl.glGetUniformLocation(prog, b"u_resolution")
+    if u_time < 0 or u_resolution < 0:
+        raise RuntimeError("Shader uniforms missing")
+    gl.glUniform2f(u_resolution, ctypes.c_float(width), ctypes.c_float(height))
     vao = ctypes.c_uint(0)
     gl.glGenVertexArrays(1, ctypes.byref(vao))
     gl.glBindVertexArray(vao.value)
@@ -504,6 +592,15 @@ def bench_gpu_egl_frametimes(width=2560, height=1600, frames=240, cpu_load_worke
     frame_ms = []
     peak_telemetry = None
     try:
+        gl.glClearColor.argtypes = [ctypes.c_float] * 4
+        gl.glClearColor(0.0, 0.0, 0.0, 0.0)
+        gl.glClear(0x4000)
+        gl.glUniform1f(u_time, ctypes.c_float(0.5))
+        gl.glDrawArrays(0x0004, 0, 3)
+        pixel = (ctypes.c_ubyte * 4)()
+        gl.glReadPixels(width // 2, height // 2, 1, 1, 0x1908, 0x1401, ctypes.byref(pixel))
+        if pixel[3] != 255 or gl.glGetError():
+            raise RuntimeError("GPU render readback failed")
         # Warmup 20 frames so GPU boosts cleanly
         for i in range(20):
             gl.glUniform1f(u_time, ctypes.c_float(i * 0.02))
@@ -518,6 +615,8 @@ def bench_gpu_egl_frametimes(width=2560, height=1600, frames=240, cpu_load_worke
             frame_ms.append((t1 - t0) / 1_000_000.0)
             if i == frames // 2:
                 peak_telemetry = sample_thermals_and_power()
+        if gl.glGetError():
+            raise RuntimeError("GPU rendering produced GL errors")
     finally:
         stop_event.set()
         for p in spinners:
@@ -535,11 +634,11 @@ def bench_gpu_egl_frametimes(width=2560, height=1600, frames=240, cpu_load_worke
         "renderer": renderer_name,
         "resolution": f"{width}x{height}",
         "median_fps": round(1000.0 / med_ms, 2) if med_ms > 0 else 0.0,
-        "1pct_low_fps": round(1000.0 / p99_ms, 2) if p99_ms > 0 else 0.0,
+        "1pct_low_fps": round(1000.0 / statistics.fmean(s_ms[-max(1, math.ceil(len(s_ms) * 0.01)):]), 2),
         "frametime_p50_ms": round(med_ms, 3),
         "frametime_p95_ms": round(p95_ms, 3),
         "frametime_p99_ms": round(p99_ms, 3),
-        "peak_telemetry": peak_telemetry,
+        "mixed_load_sample": peak_telemetry,
     }
 
 
@@ -547,9 +646,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repeats", type=int, default=5, help="Repetitions per benchmark (default: 5)")
     ap.add_argument("--output", type=Path, help="Optional JSON output file")
+    ap.add_argument("--training-seconds", type=int, default=0, help="Repeat mixed workloads for at least this many seconds")
     ap.add_argument("--io-dir", type=Path, default=Path.cwd(), help="Directory on target filesystem for I/O test")
     args = ap.parse_args()
-
+    if args.repeats < 1 or args.training_seconds < 0:
+        ap.error("Invalid repeat or training duration")
+    topology = discover_topology()
+    started = time.monotonic()
     sys_info = collect_system_profile()
     idle_telemetry = sample_thermals_and_power()
 
@@ -560,7 +663,10 @@ def main():
     dev_tp_runs = []
     io_fdatasync_p50 = []
     io_seq_write = []
-    io_seq_read = []
+    io_cached_read = []
+    io_direct_read = []
+    direct_read_errors = []
+    io_fdatasync_p99 = []
     mem_bw_runs = []
     gpu_idle_fps = []
     gpu_idle_1pct = []
@@ -569,14 +675,18 @@ def main():
     gpu_loaded_1pct = []
     gpu_loaded_p99_ms = []
     gpu_renderer = None
+    gpu_errors = []
     peak_gpu_load_telemetry = None
 
     with tempfile.TemporaryDirectory(prefix=".yohaku-iobench-", dir=args.io_dir.resolve()) as tmp_io:
         io_path = Path(tmp_io)
-        for r in range(args.repeats):
-            intra_ccd_runs.append(bench_pipe_pingpong(0, 2, hops=25000))
-            if (os.cpu_count() or 1) > 16:
-                inter_ccd_runs.append(bench_pipe_pingpong(0, 16, hops=25000))
+        r = 0
+        while r < args.repeats or time.monotonic() - started < args.training_seconds:
+            r += 1
+            print(f"Mixed workload round {r}", flush=True)
+            intra_ccd_runs.append(bench_pipe_pingpong(*topology["intra_pair"], hops=25000))
+            if topology["inter_pair"]:
+                inter_ccd_runs.append(bench_pipe_pingpong(*topology["inter_pair"], hops=25000))
             jit = bench_wakeup_jitter(workers=min(24, os.cpu_count() or 8), samples=600)
             jitter_p50_runs.append(jit["p50_us"])
             jitter_p99_runs.append(jit["p99_us"])
@@ -584,7 +694,12 @@ def main():
             io_res = bench_storage_io(io_path)
             io_fdatasync_p50.append(io_res["fdatasync_4k_p50_us"])
             io_seq_write.append(io_res["seq_write_mib_s"])
-            io_seq_read.append(io_res["seq_read_mib_s"])
+            io_fdatasync_p99.append(io_res["fdatasync_4k_p99_us"])
+            io_cached_read.append(io_res["cached_read_mib_s"])
+            if io_res["direct_read_mib_s"] is not None:
+                io_direct_read.append(io_res["direct_read_mib_s"])
+            else:
+                direct_read_errors.append(io_res["direct_read_error"])
             mem_res = bench_memory_pressure(size_mib=1024)
             mem_bw_runs.append(mem_res["throughput_gib_s"])
 
@@ -594,26 +709,32 @@ def main():
                 gpu_idle_fps.append(gpu_clean["median_fps"])
                 gpu_idle_1pct.append(gpu_clean["1pct_low_fps"])
                 gpu_idle_p99_ms.append(gpu_clean["frametime_p99_ms"])
+            else:
+                gpu_errors.append(gpu_clean.get("reason"))
             gpu_contended = bench_gpu_egl_frametimes(frames=220, cpu_load_workers=min(16, os.cpu_count() or 8))
             if gpu_contended.get("supported"):
                 gpu_loaded_fps.append(gpu_contended["median_fps"])
                 gpu_loaded_1pct.append(gpu_contended["1pct_low_fps"])
                 gpu_loaded_p99_ms.append(gpu_contended["frametime_p99_ms"])
-                peak_gpu_load_telemetry = gpu_contended["peak_telemetry"]
+                peak_gpu_load_telemetry = gpu_contended["mixed_load_sample"]
+            else:
+                gpu_errors.append(gpu_contended.get("reason"))
 
     post_telemetry = sample_thermals_and_power()
     report = {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "repeats": args.repeats,
+        "repeats": r,
+        "duration_s": round(time.monotonic() - started, 2),
+        "topology": topology,
         "system": sys_info,
         "telemetry": {
             "idle_before": idle_telemetry,
-            "peak_mixed_load": peak_gpu_load_telemetry,
-            "post_cooldown": post_telemetry,
+            "mixed_load_sample": peak_gpu_load_telemetry,
+            "post_run": post_telemetry,
         },
         "scheduler_latency": {
-            "pipe_switch_intra_ccd0_cpu0_cpu2_us": summarize(intra_ccd_runs),
-            "pipe_switch_inter_ccd_cpu0_cpu16_us": summarize(inter_ccd_runs) if inter_ccd_runs else None,
+            "socket_switch_same_llc_us": summarize(intra_ccd_runs),
+            "socket_switch_cross_llc_us": summarize(inter_ccd_runs) if inter_ccd_runs else None,
             "interactive_wakeup_jitter_24t_load_p50_us": summarize(jitter_p50_runs),
             "interactive_wakeup_jitter_24t_load_p99_us": summarize(jitter_p99_runs),
         },
@@ -623,13 +744,17 @@ def main():
         "storage_luks_btrfs_nvme": {
             "fdatasync_4k_p50_us": summarize(io_fdatasync_p50),
             "seq_write_128m_mib_s": summarize(io_seq_write),
-            "seq_read_128m_mib_s": summarize(io_seq_read),
+            "cached_read_128m_mib_s": summarize(io_cached_read),
+            "direct_read_128m_mib_s": summarize(io_direct_read) if io_direct_read else None,
+            "direct_read_errors": direct_read_errors,
+            "fdatasync_4k_p99_us": summarize(io_fdatasync_p99),
         },
-        "memory_pressure_1gib": {
+        "memory_allocation_1gib": {
             "alloc_touch_gib_s": summarize(mem_bw_runs),
         },
         "gpu_egl_gles3_2560x1600": {
             "renderer": gpu_renderer,
+            "errors": gpu_errors,
             "uncontended_median_fps": summarize(gpu_idle_fps) if gpu_idle_fps else None,
             "uncontended_1pct_low_fps": summarize(gpu_idle_1pct) if gpu_idle_1pct else None,
             "uncontended_p99_ms": summarize(gpu_idle_p99_ms) if gpu_idle_p99_ms else None,

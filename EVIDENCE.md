@@ -107,7 +107,7 @@
 2. **原生 RPM 规范与隐私隔离**：Fedora 45 `rpm-build-6.1.0`（`rpmspec`）完整解析全部 6 套编译配置；`.nosrc.rpm` 经 `rpm2cpio` 实测零私有 PGO 文件泄露。
 3. **生产级 GCC 与实验级 Clang ThinLTO 全量编译**：完整产出 `dist/gcc`（`7.3.8-2.yohaku.fc45`）与 `dist/thinlto-afdo-train`（`7.3.8-2.yohaku.lto.afdo.train.fc45` + `pgo-vmlinux.zst`）全套 RPM/SRPM 与 SHA-256 清单。
 4. **双外置驱动离线编译与加密验签**：在 `--network=none` 容器中针对 GCC 与 Clang ThinLTO 两套新内核完整跑通 `vmlinuz` `sbsign`/`sbverify`、`kmod-nvidia-open-620.85.02`（5 模块）与 `kmod-legion-laptop-0.1.10` 编译及 `verify-module-signature.py` PKCS#7 验签，且 `plan_requests` 已对宿主机真实 `rpm-ostree status --json` 验证通过。
-5. **自动化测试套件**：`tools/test_profiles.py`、`tools/test_update.py`、`tools/test_pgo.py` 共 历史测试报告为 21 项通过，当前提交以 CI 实际结果为准。
+5. **自动化测试套件**：`tools/test_profiles.py`、`tools/test_update.py`、`tools/test_pgo.py` 历史测试报告为 21 项通过，当前提交以 CI 实际结果为准。
 
 ### B. 实验性功能（需按门禁评估后晋升）
 1. **Clang 23 ThinLTO 构建（`thinlto`）**：已完成全内核与双外置驱动编译验签，代码体积更优，待实机长稳与多游戏对比后可评估是否替代 GCC 成为默认配置。
@@ -122,3 +122,7 @@
    ```
 2. 重启进入 `7.3.8-2.yohaku.fc45.x86_64`，验证 `/sys/block/nvme0n1/queue/scheduler` 为 `[none]`、`zswap` 为 `N`、`legion_laptop` 与 `nvidia` 正常加载，并运行 `python3 tools/benchmark-suite.py --repeats 5 --output dist/benchmark-host-7.3.8-2-gcc.json` 与已保存的 `dist/benchmark-host-7.3.8-1.json`（及 启动管理器切换至已 Pin 的 Stock Fedora 部署）完成裸机 A/B 对比。
 3. 执行一次物理合盖/命令睡眠唤醒测试（`systemctl suspend` -> 唤醒），确认 ACPI `[deep]` S3 恢复后 Wayland、NVIDIA Open、Wi-Fi（MT7922）与 `clocksource=tsc` 无异常。
+
+## 6. 新版验收边界
+
+历史报告中的固定 CPU 编号、旧 GPU shader 与 128 MiB 缓存读取结果不作为新版性能提升证据。新 benchmark 从实际 L3 cache / SMT 拓扑选取核心，要求 NVIDIA EGL 渲染目标有效并执行像素回读，分别记录缓存读取和 O_DIRECT 请求的读取结果，1% low 按最慢 1% 帧耗时均值计算。1 GiB 分配测试不是全内存压力或 DRAM 硬件诊断；温度与功耗为抽样快照。个人最终候选需要通过真实两轮 PGO 训练与单次完整实机验收，公共 CI 不包含私有采样。尚无最终个人 PGO 验收结果。

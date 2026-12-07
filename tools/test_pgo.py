@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import tempfile
 import unittest
+from unittest.mock import patch, MagicMock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -50,6 +51,24 @@ class PGOCollectTests(unittest.TestCase):
             (top / "pgo-vmlinux.zst").write_bytes(b"tampered")
             with self.assertRaises(RuntimeError):
                 pgo.verify_train_dir(top)
+
+
+    def test_full_build_id_required(self):
+        with patch.object(pgo.shutil, "which", return_value="/usr/bin/perf"), \
+             patch.object(pgo.subprocess, "check_output", return_value="a" * 20 + " [kernel.kallsyms]\n"):
+            with self.assertRaises(RuntimeError):
+                pgo.verify_perf_matches_vmlinux([Path("sample")], "a" * 40)
+
+    def test_modern_propeller_flags(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            with patch.object(pgo.subprocess, "run",
+                              return_value=MagicMock(stdout="cc_profile ld_profile propeller_options")):
+                cmd = pgo.propeller_command("gen", root / "vmlinux", [root / "sample"],
+                                            root / "cc", root / "ld", root)
+            self.assertIn("--profile_type=PERF_LBR", cmd)
+            self.assertIn("--propeller_options=output_module_name: true", cmd)
+            self.assertIn(f"--cc_profile={root / 'cc'}", cmd)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Advance the local 7945HX PGO workflow by one boot; never reboot automatically."""
+import argparse
+import hashlib
+import json
+import os
+import platform
+import pwd
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "tools"
+PROFILES = ("thinlto-afdo-train", "thinlto-propeller-train", "thinlto-propeller")
+LOCK = ROOT / "sources.lock.json"
+
+
+def require(ok, msg):
+    if not ok:
+        raise RuntimeError(msg)
+
+
+def run(*args, capture=False):
+    return subprocess.run([str(a) for a in args], cwd=ROOT, check=True, text=True,
+                          stdout=subprocess.PIPE if capture else None).stdout
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def read_json(path):
+    return json.loads(path.read_text())
+
+
+def inside(path):
+    return "/work/" + path.resolve().relative_to(ROOT).as_posix()
+
+
+def verify_sums(root, manifest):
+    require(manifest.is_file(), f"Missing manifest: {manifest}")
+    seen = set()
+    for line in manifest.read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
+        require(match is not None, "Malformed manifest")
+        checksum, filename = match.groups()
+        path = Path(filename)
+        # Older local builds recorded absolute /work paths; relocate only RPM
+        # paths, never follow the original build machine's absolute path.
+        if path.is_absolute():
+            indexes = [i for i, part in enumerate(path.parts) if part in ("RPMS", "SRPMS")]
+            require(len(indexes) == 1, "Unexpected absolute manifest path")
+            path = Path(*path.parts[indexes[0]:])
+        require(".." not in path.parts and path not in seen, "Unsafe or duplicate manifest path")
+        seen.add(path)
+        dest = root / path
+        require(dest.is_file() and not dest.is_symlink() and dest.resolve().is_relative_to(root.resolve())
+                and digest(dest) == checksum, f"Artifact verification failed: {dest}")
+    require(seen, "Empty manifest")
+    return seen
+
+
+def verify_build(root, profile, inputs):
+    require(digest(root / "sources.lock.json") == digest(LOCK), "Build source lock differs")
+    seen = verify_sums(root, root / "SHA256SUMS")
+    actual = {p.relative_to(root) for folder in ("RPMS", "SRPMS") for p in (root / folder).rglob("*.rpm")}
+    require(actual == seen and len(list((root / "RPMS").rglob("*.rpm"))) == 5,
+            "Incomplete or unexpected RPM set")
+    pgo = verify_sums(root, root / "PGO-SHA256SUMS")
+    require({Path(n) for n in ("pgo-vmlinux.zst", "pgo-build-id.txt", "pgo-kernel-release.txt",
+                              "pgo-inputs.json", "verified-kernel.config", "build-environment.txt")} <= pgo,
+            "Incomplete PGO training artifacts")
+    metadata = read_json(root / "pgo-inputs.json")
+    require(metadata["profile"] == profile and metadata["source_lock_sha256"] == digest(LOCK),
+            "Wrong PGO build profile or source lock")
+    require(metadata["inputs_sha256"] == {name: digest(path) for name, path in inputs.items()},
+            "PGO input lineage mismatch")
+    release = (root / "pgo-kernel-release.txt").read_text().strip()
+    patterns = {
+        PROFILES[0]: r"\.yohaku\.lto\.afdo\.train\.fc45\.x86_64$",
+        PROFILES[1]: r"\.yohaku\.lto\.propeller\.train\.pgo[0-9a-f]{16}\.fc45\.x86_64$",
+        PROFILES[2]: r"\.yohaku\.lto\.propeller\.pgo[0-9a-f]{16}\.fc45\.x86_64$",
+    }
+    require(re.search(patterns[profile], release), "Unexpected training/final release")
+    if inputs:
+        require(".pgo" + metadata["input_id"] + "." in release, "PGO input ID differs from RPM release")
+    return release
+
+
+def ensure_image(state, name, dockerfile, builder=False):
+    marker = state / (name + ".image")
+    if marker.is_file():
+        iid = marker.read_text().strip()
+        require(re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", iid), "Invalid saved image ID")
+        run("podman", "image", "exists", iid)
+        return iid
+    with tempfile.TemporaryDirectory(prefix="yohaku-context-") as tmp:
+        context = Path(tmp)
+        shutil.copyfile(dockerfile, context / "Containerfile")
+        if builder:
+            for name2 in ("prepare.py", "sources.lock.json"):
+                shutil.copyfile(ROOT / name2, context / name2)
+            shutil.copytree(ROOT / "sources", context / "sources")
+        iidfile = context / "iid"
+        run("podman", "build", "--layers", "--iidfile", iidfile, context)
+        iid = iidfile.read_text().strip()
+        require(re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", iid), "Invalid built image ID")
+        marker.write_text(iid + "\n")
+        return iid
+
+
+def ensure_mirror(state):
+    mirror = state / "kernel.git"
+    lock = read_json(LOCK)["kernel"]
+    if not mirror.exists():
+        run("git", "init", "--bare", mirror)
+    # Exact fetch, no credentials. A successful fetch is reused after reboot.
+    check = subprocess.run(["git", "-C", str(mirror), "cat-file", "-e", lock["commit"] + "^{commit}"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if check.returncode:
+        run("git", "-c", "credential.helper=", "-C", mirror, "fetch", "--depth=1", "--no-tags",
+            lock["repository"], lock["commit"])
+        require(run("git", "-C", mirror, "rev-parse", "FETCH_HEAD", capture=True).strip() == lock["commit"],
+                "Wrong fetched kernel commit")
+    run("git", "-C", mirror, "update-ref", "refs/heads/locked", lock["commit"])
+    return mirror
+
+
+def image_run(image, *args, mirror=None):
+    mounts = ["-v", str(ROOT) + ":/work:Z", "-w", "/work"]
+    if mirror:
+        mounts += ["-v", str(mirror) + ":/mirror:ro,Z",
+                   "-e", "YOHAKU_GIT_MIRROR=/mirror", "-e", "YOHAKU_SKIP_DISTRO_SYNC=1",
+                   "-e", "YOHAKU_SKIP_BUILDDEP=1", "-e", "YOHAKU_JOBS=12"]
+    run("podman", "run", "--rm", "--network=none", *mounts, image, *args)
+
+
+def toolchain(image):
+    return run("podman", "run", "--rm", "--network=none", image, "rpm", "-q",
+               "zstd", "libzstd", "libzstd-devel", "gcc", "clang", "lld", "llvm", "rust",
+               capture=True).splitlines()
+
+
+def build(state, image, mirror, profile, inputs):
+    target = state / profile
+    # Reuse the user's earlier AutoFDO training build only when all checks,
+    # source lock and exact compiler package versions match the frozen image.
+    candidates = [target]
+    if profile == PROFILES[0]:
+        candidates.append(ROOT / "dist" / profile)
+    versions = set(toolchain(image))
+    for path in candidates:
+        if not path.exists():
+            continue
+        try:
+            verify_build(path, profile, inputs)
+            require(versions <= set((path / "build-environment.txt").read_text().splitlines()),
+                    "Compiler/toolchain differs")
+            print("Reusing verified build:", path, flush=True)
+            return path
+        except (RuntimeError, OSError, ValueError) as exc:
+            if path == target:
+                # Preserve failed output instead of deleting a user's artifacts.
+                raise RuntimeError(f"Partial or mismatched build {path}: {exc}. Move it aside before rebuilding.") from exc
+            print("Existing external training build not reused:", exc, flush=True)
+    arguments = [profile, inside(target)]
+    if inputs:
+        arguments.append(inside(inputs["yohaku.afdo"]))
+    if profile == PROFILES[2]:
+        arguments.append(inside(inputs["yohaku_cc_profile.txt"]).removesuffix("_cc_profile.txt"))
+    image_run(image, "bash", "build.sh", *arguments, mirror=mirror)
+    verify_build(target, profile, inputs)
+    require(versions <= set((target / "build-environment.txt").read_text().splitlines()), "Build toolchain changed")
+    return target
+
+
+def booted():
+    deployments = json.loads(run("rpm-ostree", "status", "--json", capture=True))["deployments"]
+    require(deployments and deployments[0].get("booted") and not deployments[0].get("staged"),
+            "Finish or cancel the pending deployment before advancing")
+    return deployments[0]
+
+
+def stage(state, candidate, current, configure):
+    kver = (candidate / "pgo-kernel-release.txt").read_text().strip()
+    marker = state / (kver + "." + current["checksum"] + ".bundle")
+    configure_args = ["--configure-nvidia-testing"] if configure else []
+    run("sudo", "bash", TOOLS / "install-updater.sh")
+    if marker.is_file():
+        bundle = marker.read_text().strip()
+    else:
+        driver = run("rpm", "-q", "--qf", "%{EPOCHNUM}:%{VERSION}-%{RELEASE}",
+                     "xorg-x11-drv-nvidia", capture=True).strip()
+        kmod = run("rpm", "-q", "--qf", "%{EPOCHNUM}:%{VERSION}-%{RELEASE}",
+                   "kmod-nvidia-open-" + platform.release(), capture=True).strip()
+        command = ["sudo", "yohaku-update", "--candidate", str(candidate), "--driver", driver,
+                   "--kmod", kmod, *configure_args]
+        bundle = None
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, cwd=ROOT) as proc:
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+                if line.startswith("Verified bundle: "):
+                    bundle = line.partition(": ")[2].strip()
+            require(proc.wait() == 0, "Local signed bundle preparation failed")
+        require(bundle and bundle.startswith("/var/lib/yohaku-update/candidate-") and bundle.endswith("/bundle"),
+                "Missing verified bundle path")
+        marker.write_text(bundle + "\n")
+    run("sudo", "yohaku-update", "--bundle", bundle, "--stage", *configure_args)
+    print("Pending deployment verified:", kver, flush=True)
+    print("Reboot manually, then run this same command again.", flush=True)
+
+
+def record(state, train, name, seconds):
+    release = (train / "pgo-kernel-release.txt").read_text().strip()
+    require(platform.release() == release, "Boot the exact training kernel")
+    run("nvidia-smi")
+    run("sudo", "bash", TOOLS / "install-updater.sh")
+    raw = state / (name + ".perf.data")
+    if not raw.exists():
+        user = pwd.getpwuid(os.getuid()).pw_name
+        print("Recording real system-wide kernel branches. Use your desktop normally during sampling.", flush=True)
+        run("sudo", "yohaku-pgo-collect", "record", "--train-dir", train, "--output", raw,
+            "--", "runuser", "-u", user, "--", "python3", TOOLS / "benchmark-suite.py",
+            "--repeats", "1", "--training-seconds", str(seconds), "--io-dir", Path.home(),
+            "--output", state / (name + "-workload.json"))
+    return raw
+
+
+def profile_provenance(state, train, raw, outputs, converter):
+    marker = state / (raw.name + ".provenance.json")
+    data = {
+        "training_kernel": (train / "pgo-kernel-release.txt").read_text().strip(),
+        "training_build_id": (train / "pgo-build-id.txt").read_text().strip(),
+        "source_lock": digest(LOCK),
+        "sample_sha256": digest(raw),
+        "converter_image": converter,
+        "profiles": {path.name: digest(path) for path in outputs},
+    }
+    if marker.exists():
+        require(read_json(marker) == data, "Profile/sample lineage differs from saved provenance")
+    else:
+        # Only the caller who has just converted the sample may create this
+        # record; do not retroactively trust unknown existing profiles.
+        marker.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def convert(state, train, raw, outputs, converter, *arguments):
+    marker = state / (raw.name + ".provenance.json")
+    present = [p.is_file() for p in outputs]
+    if any(present):
+        require(all(present) and marker.is_file(), "Incomplete or unproven existing profile output")
+    else:
+        require(not marker.exists(), "Missing profiles for existing provenance record")
+        image_run(converter, "python3", "/work/tools/pgo-collect.py", *arguments)
+    profile_provenance(state, train, raw, outputs, converter)
+
+
+def step_for(kver):
+    if re.search(r"\.yohaku\.lto\.propeller\.pgo[0-9a-f]{16}\.fc45\.x86_64$", kver):
+        return "accept"
+    if ".lto.propeller.train." in kver:
+        return "propeller"
+    if ".lto.afdo.train." in kver:
+        return "afdo"
+    if ".yohaku." in kver and ".pgo" not in kver and ".train." not in kver:
+        return "start"
+    raise RuntimeError("Unsupported running kernel for this personal workflow: " + kver)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--configure-nvidia-testing", action="store_true",
+                    help="Explicitly allow a scoped NVIDIA-only testing source")
+    ap.add_argument("--training-seconds", type=int, default=180)
+    ap.add_argument("--suspend", action="store_true", help="Include real sleep/wake in final acceptance")
+    args = ap.parse_args()
+    require(os.geteuid() != 0, "Run as the desktop user, not sudo")
+    require(args.training_seconds >= 120, "Use at least 120 seconds of mixed load per training stage")
+    require("AMD Ryzen 9 7945HX" in Path("/proc/cpuinfo").read_text() and
+            "amd_lbr_v2" in Path("/proc/cpuinfo").read_text(), "This workflow is for the 7945HX with AMD LBR v2")
+    require(Path("/run/ostree-booted").exists(), "Fedora Atomic required")
+    os.umask(0o077)
+    state = ROOT / "dist/personal-pgo" / digest(LOCK)[:16]
+    state.mkdir(parents=True, exist_ok=True)
+    state.chmod(0o700)
+    import fcntl
+    with (state / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = booted()
+        step = step_for(platform.release())
+        afdo = state / "yohaku.afdo"
+        cc = state / "yohaku_cc_profile.txt"
+        ld = state / "yohaku_ld_profile.txt"
+        final_inputs = {"yohaku.afdo": afdo, "yohaku_cc_profile.txt": cc, "yohaku_ld_profile.txt": ld}
+        if step == "accept":
+            final = state / PROFILES[2]
+            release = verify_build(final, PROFILES[2], final_inputs)
+            require(platform.release() == release, "Wrong final optimized kernel")
+            require(args.suspend, "Pass --suspend to include the required physical sleep/wake check")
+            report = state / "acceptance.json"
+            if report.is_file() and read_json(report).get("status") == "PASS":
+                print("Acceptance already passed:", report)
+                return
+            run("python3", TOOLS / "release-check.py", "--expected", release, "--candidate", final,
+                "--output", report, "--suspend")
+            return
+
+        # Freeze toolchain and converter before collecting private samples.
+        image = ensure_image(state, "builder", TOOLS / "pgo-builder.Containerfile", builder=True)
+        converter = ensure_image(state, "converter", TOOLS / "pgo-converter.Containerfile")
+        mirror = ensure_mirror(state)
+        train = build(state, image, mirror, PROFILES[0], {})
+        if step == "start":
+            stage(state, train, current, args.configure_nvidia_testing)
+            return
+        if step == "afdo":
+            raw = record(state, train, "afdo", args.training_seconds)
+            convert(state, train, raw, [afdo], converter, "convert-afdo",
+                    "--train-dir", inside(train), "--perf-data", inside(raw), "--output", inside(afdo))
+            prop_train = build(state, image, mirror, PROFILES[1], {"yohaku.afdo": afdo})
+            stage(state, prop_train, current, args.configure_nvidia_testing)
+            return
+        prop_train = state / PROFILES[1]
+        verify_build(prop_train, PROFILES[1], {"yohaku.afdo": afdo})
+        raw = record(state, prop_train, "propeller", args.training_seconds)
+        require((state / "afdo.perf.data.provenance.json").is_file(), "Missing AutoFDO provenance")
+        profile_provenance(state, train, state / "afdo.perf.data", [afdo], converter)
+        convert(state, prop_train, raw, [cc, ld], converter, "convert-propeller",
+                "--train-dir", inside(prop_train), "--perf-data", inside(raw),
+                "--output-prefix", inside(state / "yohaku"))
+        final = build(state, image, mirror, PROFILES[2], final_inputs)
+        stage(state, final, current, args.configure_nvidia_testing)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"Personal PGO stopped without rebooting: {exc}")

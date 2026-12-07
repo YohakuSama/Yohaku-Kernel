@@ -32,7 +32,7 @@ def parse_perf_kernel_build_ids(text):
     for line in text.splitlines():
         parts = line.split()
         if len(parts) >= 2 and re.fullmatch(r"[0-9a-f]{20,64}", parts[0]):
-            if "kallsyms" in parts[1] or "vmlinux" in parts[1]:
+            if parts[1] == "[kernel.kallsyms]" or Path(parts[1]).name == "vmlinux":
                 ids.add(parts[0])
     return ids
 
@@ -124,45 +124,55 @@ def cmd_record(args):
     event_args = select_perf_branch_args(cap, perf_bin)
     out = args.output.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
+    require(not out.exists(), "Refusing to overwrite an existing perf sample")
+    require(args.period > 0, "Invalid sampling period")
     workload = list(args.workload)
     if workload and workload[0] == "--":
         workload = workload[1:]
     require(bool(workload), "Specify a workload command after '--' (e.g. -- sleep 60)")
-    cmd = [
-        perf_bin,
-        "record",
-        *event_args,
-        "-a",
-        "-N",
-        "-b",
-        "-c",
-        str(args.period),
-        "-o",
-        str(out),
-        "--",
-        *workload,
-    ]
-    subprocess.run(cmd, check=True)
-    buildids = subprocess.check_output([perf_bin, "buildid-list", "-i", str(out)], text=True)
-    recorded_ids = parse_perf_kernel_build_ids(buildids)
-    require(
-        any( expected_build_id.startswith(rid) or rid.startswith(expected_build_id) for rid in recorded_ids ),
-        f"Recorded kernel Build ID {sorted(recorded_ids)} does not match training vmlinux {expected_build_id}",
-    )
-    print(f"PASS: verified LBR perf profile {out} against Build ID {expected_build_id}")
+    with tempfile.TemporaryDirectory(prefix=".perf-record-", dir=out.parent) as tmp:
+        data = Path(tmp) / "perf.data"
+        cmd = [perf_bin, "record", *event_args, "-a", "-N", "-b", "-c", str(args.period),
+               "-o", str(data), "--", *workload]
+        subprocess.run(cmd, check=True)
+        verify_perf_matches_vmlinux([data], expected_build_id)
+        count = count_branch_samples(perf_bin, data)
+        require(count >= 1000, f"Only {count} branch-stack samples; repeat with longer workload or smaller period")
+        os.chmod(data, 0o600)
+        if os.environ.get("SUDO_UID") and os.environ.get("SUDO_GID"):
+            os.chown(data, int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
+        os.link(data, out)
+    print(f"PASS: {count} verified branch-stack samples, kernel Build ID {expected_build_id}")
+
+
+def count_branch_samples(perf_bin, path):
+    """Count actual sampled branch stacks, not file size or advertised CPU flags."""
+    command = [perf_bin, "script", "-i", str(path), "-F", "ip,brstack"]
+    count = 0
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
+        for line in proc.stdout:
+            if re.search(r"(?:0x)?[0-9a-f]+/(?:0x)?[0-9a-f]+/", line, re.I):
+                count += 1
+        require(proc.wait() == 0, "perf cannot decode recorded branch stacks")
+    return count
 
 
 def verify_perf_matches_vmlinux(perf_files, expected_build_id):
     perf_bin = shutil.which("perf")
-    if not perf_bin:
-        return
+    require(perf_bin is not None, "perf is required to validate sample Build IDs")
     for pf in perf_files:
         buildids = subprocess.check_output([perf_bin, "buildid-list", "-i", str(pf)], text=True)
         recorded_ids = parse_perf_kernel_build_ids(buildids)
-        require(
-            any(expected_build_id.startswith(rid) or rid.startswith(expected_build_id) for rid in recorded_ids),
-            f"Profile {pf} kernel Build ID {sorted(recorded_ids)} mismatches training vmlinux {expected_build_id}",
-        )
+        require(expected_build_id in recorded_ids,
+                f"Profile {pf} kernel Build ID {sorted(recorded_ids)} mismatches training vmlinux {expected_build_id}")
+
+
+def validate_samples(perf_files, expected_build_id):
+    verify_perf_matches_vmlinux(perf_files, expected_build_id)
+    perf_bin = shutil.which("perf")
+    count = sum(count_branch_samples(perf_bin, path) for path in perf_files)
+    require(count >= 1000, f"Insufficient hardware branch stacks: {count}")
+    return count
 
 
 def cmd_convert_afdo(args):
@@ -170,7 +180,7 @@ def cmd_convert_afdo(args):
     perf_files = [p.resolve() for p in args.perf_data]
     for pf in perf_files:
         require(pf.is_file() and pf.stat().st_size > 0, f"Missing or empty perf.data: {pf}")
-    verify_perf_matches_vmlinux(perf_files, expected_build_id)
+    validate_samples(perf_files, expected_build_id)
     profgen = shutil.which("llvm-profgen")
     create_prof = shutil.which("create_llvm_prof")
     profdata = shutil.which("llvm-profdata")
@@ -178,7 +188,8 @@ def cmd_convert_afdo(args):
     require(profdata is not None, "Install llvm (llvm-profdata) to validate AutoFDO output")
     out = args.output.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="yohaku-afdo-conv-") as tmp:
+    require(not out.exists(), "Refusing to overwrite AutoFDO profile")
+    with tempfile.TemporaryDirectory(prefix=".yohaku-afdo-conv-", dir=out.parent) as tmp:
         work = Path(tmp)
         vmlinux = work / "vmlinux"
         subprocess.run(["zstd", "-qdc", str(vmlinux_zst), "-o", str(vmlinux)], check=True)
@@ -212,15 +223,19 @@ def cmd_convert_afdo(args):
                     check=True,
                 )
             partials.append(part)
+        result = work / "result.afdo"
         if len(partials) == 1:
-            shutil.copyfile(partials[0], out)
+            shutil.copyfile(partials[0], result)
         else:
             subprocess.run(
-                [profdata, "merge", "--sample", "--extbinary", "-o", str(out), *map(str, partials)],
+                [profdata, "merge", "--sample", "--extbinary", "-o", str(result), *map(str, partials)],
                 check=True,
             )
-        summary = subprocess.check_output([profdata, "show", "--sample", str(out)], text=True)
-        require(bool(summary.strip()), "Generated AutoFDO profile is empty")
+        summary = subprocess.check_output([profdata, "show", "--sample", "--all-functions", str(result)], text=True)
+        require(result.stat().st_size > 0 and bool(re.search(r"(?m)^Function: .*: [1-9]\d*,", summary)),
+                "Generated AutoFDO profile contains no reported samples")
+        os.chmod(result, 0o600)
+        os.link(result, out)
     print(f"PASS: verified AutoFDO profile {out} (sha256={sha256_file(out)})")
 
 
@@ -229,40 +244,53 @@ def cmd_convert_propeller(args):
     perf_files = [p.resolve() for p in args.perf_data]
     for pf in perf_files:
         require(pf.is_file() and pf.stat().st_size > 0, f"Missing or empty perf.data: {pf}")
-    verify_perf_matches_vmlinux(perf_files, expected_build_id)
+    validate_samples(perf_files, expected_build_id)
     gen_prop = shutil.which("generate_propeller_profiles") or shutil.which("create_llvm_prof")
     require(gen_prop is not None, "Install llvm-propeller (generate_propeller_profiles) for Propeller conversion")
     prefix = Path(os.path.abspath(args.output_prefix))
     prefix.parent.mkdir(parents=True, exist_ok=True)
     cc_out = Path(str(prefix) + "_cc_profile.txt")
     ld_out = Path(str(prefix) + "_ld_profile.txt")
-    with tempfile.TemporaryDirectory(prefix="yohaku-prop-conv-") as tmp:
+    require(not cc_out.exists() and not ld_out.exists(), "Refusing to overwrite Propeller profiles")
+    with tempfile.TemporaryDirectory(prefix=".yohaku-prop-conv-", dir=prefix.parent) as tmp:
         work = Path(tmp)
         vmlinux = work / "vmlinux"
         subprocess.run(["zstd", "-qdc", str(vmlinux_zst), "-o", str(vmlinux)], check=True)
         notes = subprocess.check_output(["readelf", "-n", str(vmlinux)], text=True)
         require(parse_build_id(notes) == expected_build_id, "Decompressed vmlinux Build ID mismatch")
-        if len(perf_files) == 1:
-            prof_arg = str(perf_files[0])
-        else:
-            list_file = work / "perf.list"
-            list_file.write_text("\n".join(str(p) for p in perf_files) + "\n")
-            prof_arg = "@" + str(list_file)
-        subprocess.run(
-            [
-                gen_prop,
-                f"--binary={vmlinux}",
-                f"--profile={prof_arg}",
-                "--format=propeller",
-                "--propeller_output_module_name",
-                f"--out={cc_out}",
-                f"--propeller_symorder={ld_out}",
-            ],
-            check=True,
-        )
-    require(cc_out.is_file() and cc_out.stat().st_size > 0, "Empty Propeller CC profile")
-    require(ld_out.is_file() and ld_out.stat().st_size > 0, "Empty Propeller LD profile")
+        cc_tmp, ld_tmp = work / "cc.txt", work / "ld.txt"
+        subprocess.run(propeller_command(gen_prop, vmlinux, perf_files, cc_tmp, ld_tmp, work), check=True)
+        for path in (cc_tmp, ld_tmp):
+            require(path.is_file() and path.stat().st_size > 0 and bool(path.read_text().strip()),
+                    "Empty Propeller profile: " + path.name)
+            os.chmod(path, 0o600)
+        os.link(cc_tmp, cc_out)
+        try:
+            os.link(ld_tmp, ld_out)
+        except Exception:
+            cc_out.unlink()
+            raise
     print(f"PASS: verified Propeller profiles {cc_out} and {ld_out}")
+
+
+def propeller_command(tool, vmlinux, perf_files, cc, ld, work):
+    help_text = subprocess.run([tool, "--helpfull"], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, check=False).stdout
+    if "cc_profile" in help_text and "ld_profile" in help_text:
+        # Current standalone google/llvm-propeller CLI.
+        require("propeller_options" in help_text, "Unsupported standalone Propeller CLI")
+        require(all("," not in str(p) for p in perf_files), "Comma in profile path")
+        return [tool, f"--binary={vmlinux}", "--profile=" + ",".join(map(str, perf_files)),
+                "--profile_type=PERF_LBR", "--propeller_options=output_module_name: true",
+                f"--cc_profile={cc}", f"--ld_profile={ld}"]
+    if len(perf_files) == 1:
+        arg = str(perf_files[0])
+    else:
+        listing = work / "perf.list"
+        listing.write_text("\n".join(map(str, perf_files)) + "\n")
+        arg = "@" + str(listing)
+    return [tool, f"--binary={vmlinux}", f"--profile={arg}", "--format=propeller",
+            "--propeller_output_module_name", f"--out={cc}", f"--propeller_symorder={ld}"]
 
 
 def main():

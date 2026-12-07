@@ -39,7 +39,7 @@ jobs:
       - name: Syntax, unit tests, and profile preflight
         run: |
           python3 -m py_compile prepare.py tools/*.py
-          bash -n build.sh tools/update-container.sh tools/install-updater.sh
+          for script in build.sh tools/*.sh; do bash -n "$script"; done
           python3 -m unittest discover -s tools -p 'test_*.py' -v
           python3 prepare.py --topdir audit-gcc --profile gcc
           python3 prepare.py --topdir audit-lto --profile thinlto

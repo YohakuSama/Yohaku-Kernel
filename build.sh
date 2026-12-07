@@ -122,10 +122,12 @@ core="${cores[0]}"
 if [[ -f "$top/pgo-inputs.initial.json" ]]; then
     # Verify private PGO profiles are excluded from SRPM/NOSRPM CPIO payloads via NoSource.
     for srpm in "$top"/SRPMS/*.rpm; do
-        if rpm2cpio "$srpm" | cpio -t --quiet | grep -Eq '(^|/)yohaku\.(afdo|.*profile\.txt)$'; then
+        rpm2cpio "$srpm" | cpio -t --quiet > "$top/srpm-payload-list.txt"
+        if grep -Eq '(^|/)yohaku(\.afdo|_(cc|ld)_profile\.txt)$' "$top/srpm-payload-list.txt"; then
             echo "Private PGO profile leaked into SRPM payload: $srpm" >&2
             exit 1
         fi
+        rm "$top/srpm-payload-list.txt"
     done
 fi
 testdir="$(mktemp -d)"

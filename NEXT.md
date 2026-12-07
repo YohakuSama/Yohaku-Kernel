@@ -1,6 +1,6 @@
 # Yohaku Kernel 实验性编译优化流水线（ThinLTO / AutoFDO / Propeller）
 
-除默认的 GCC 16（`gcc`）生产配置外，本仓库提供实验性基于 **Clang 23 + LLD ThinLTO** 以及利用 Ryzen 9 7945HX（Zen 4 `amd_lbr_v2`）硬件分支采样数据的 **AutoFDO** 与 **Propeller** 多阶段反馈导向优化（PGO）。
+除GCC 16（`gcc`）回退配置外，本仓库提供实验性基于 **Clang 23 + LLD ThinLTO** 以及利用 Ryzen 9 7945HX（Zen 4 `amd_lbr_v2`）硬件分支采样数据的 **AutoFDO** 与 **Propeller** 多阶段反馈导向优化（PGO）。
 
 ---
 
@@ -25,7 +25,25 @@
 
 ## 2. 实机硬件采样与转换闭环（`yohaku-pgo-collect`）
 
-### 步骤一：检查宿主机硬件 LBR 能力
+### 个人定制内核的一体化流程（推荐）
+
+仅适用于当前 7945HX + RTX 4060 + Fedora Kinoite 45，并保留现有安全策略和 GCC 回退部署。不再为个人验收单独启动 ThinLTO 与 AutoFDO-only 内核。使用真实硬件样本完成最终 ThinLTO + AutoFDO + Propeller 的编译。
+
+在已审核的仓库根目录以桌面用户执行：
+
+```bash
+python3 tools/personal-pgo.py --configure-nvidia-testing --suspend
+```
+
+每次命令完成并打印待启动内核后，手动重启，再执行同一条命令。顺序为 AutoFDO 训练内核、Propeller 训练内核、最终优化内核，正常情况下共三次重启。最终内核启动后，脚本只执行一次完整功能验收（含明确的 S3 睡眠/唤醒交互）。不要求下载游戏。
+
+脚本保存冻结的构建镜像 ID、内核精确源码镜像、构建产物、签名包路径、采样文件及其哈希溯源记录于 `dist/personal-pgo/`，此目录不得提交。转换镜像从固定的 Google LLVM Propeller 提交构建，网络依赖下载先于私有样本挂载；内核编译与采样转换均禁用网络。已有训练 RPM 只有在校验值、源锁、输入及编译器包版本一致时复用。未安装 perf 时，训练部署将与内核一起安装它，避免额外重启。
+
+`--configure-nvidia-testing` 是明确授权添加仅限 NVIDIA 软件包的 GPG 校验测试源，不覆盖原有 repo。正常稳定源满足版本要求时可省略此选项。错误停止在当前阶段，不自动重启；有效的签名包和采样不被覆盖。若构建中断，保留不完整目录供诊断，移动该目录后继续。不要删除上一轮有效训练产物或清理已锁定的 Podman 镜像。
+
+最终报告：`dist/personal-pgo/<source-lock-id>/acceptance.json`、`acceptance.md` 和 `benchmark.json`。只有 PASS 表示所列功能检查全部通过；REVIEW 与 FAIL 均需处理，单次合成测试不证明相对 GCC 的性能提升，也不代表真实游戏帧率或长期稳定性。
+
+### 步骤一：检查宿主机硬件 LBR 能力（手工流程）
 
 ```bash
 python3 tools/pgo-collect.py check-host
@@ -40,7 +58,7 @@ sudo yohaku-update --candidate ./dist/thinlto-afdo-train --stage
 # 重启进入 7.3.8-2.yohaku.lto.afdo.train.fc45.x86_64
 ```
 
-### 步骤三：在真实混合负载（游戏 + 桌面交互 + 编译）下采集 LBR 样本并生成 `.afdo`
+### 步骤三：在混合负载（桌面交互 + 编译 + 合成渲染）下采集 LBR 样本并生成 `.afdo`
 
 `pgo-collect.py` 会自动比对当前运行 `uname -r`、`PGO-SHA256SUMS` 与 `perf buildid-list` 中的内核 Build ID，防止错配二进制与样本：
 
@@ -72,6 +90,6 @@ podman run --rm --network=none \
 
 ## 3. 晋升生产门禁
 
-实验配置必须与同一版本 GCC 候选包及固定的 Fedora 原版回退部署在相同电源模式（AC `performance`）、相同显卡驱动与相同工作负载下执行至少 5 轮 [tools/benchmark-suite.py](tools/benchmark-suite.py) 与实际游戏帧时间测试：
+若需要证明相对性能提升，实验配置必须与同一版本 GCC 候选包及固定的 Fedora 原版回退部署在相同电源模式（AC `performance`）、相同显卡驱动与相同工作负载下执行至少 5 轮 [tools/benchmark-suite.py](tools/benchmark-suite.py) 与实际游戏帧时间测试：
 - 不得出现启动异常、模块验签失败、S3 睡眠唤醒回退或持续温控恶化；
 - 只有在帧时间 `1% low` / `p99`、调度延迟或构建吞吐取得可复现净收益时，方可将对应 PGO 配置纳入日常主力部署。
