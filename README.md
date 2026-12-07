@@ -65,3 +65,7 @@ Kernel code/patches retain their upstream GPL-2.0 and other original notices. Th
 ## 中文状态
 
 本分支已经选定 CachyOS 7.3.7 为基础，加入 OGC 的 CPU 中断分组修复，配置 Zen 4、BORE 和签名强制校验。第一批只使用经过源文件哈希核对的改动；不把两套内核的大补丁叠加。GCC 用于首次构建，LLVM ThinLTO 保留为可选配置。首次实机已完成 Secure Boot 签名启动、NVIDIA Open 加载和短时 CPU/GPU 测试。更新工具仍待实机升级与回退验证，不能将候选构建当作正式发布。保留已验证的 Fedora 与 Yohaku 回退部署。
+
+## Experimental development branch
+
+See [NEXT.md](NEXT.md) for integration boundaries, optional AutoFDO/Propeller compiler profiles, and acceptance requirements. The first build on kernel-next is a training candidate, not a production upgrade.

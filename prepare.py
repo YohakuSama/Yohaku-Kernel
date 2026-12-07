@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parent
 LOCK = json.loads((ROOT / "sources.lock.json").read_text())
 KERNEL = LOCK["kernel"]["commit"]
 OGC_PATH = LOCK["ogc"]["selected_path"]
+PROFILES = ("gcc", "thinlto", "thinlto-afdo-train", "thinlto-afdo", "thinlto-propeller-train", "thinlto-propeller")
+PGO_PROFILES = PROFILES[2:]
+AFDO_INPUT_PROFILES = PROFILES[3:]
 
 def check(condition, message):
     if not condition:
@@ -39,6 +42,10 @@ def replace_once(text, old, new):
     return text.replace(old, new, 1)
 
 def make_spec(source, profile):
+    check(profile in PROFILES, "Unknown compiler profile")
+    pgo = profile in PGO_PROFILES
+    afdo_input = profile in AFDO_INPUT_PROFILES
+    propeller = profile in ("thinlto-propeller-train", "thinlto-propeller")
     spec = source.decode("utf-8")
     version = re.fullmatch(r"(\d+\.\d+)\.(\d+)", LOCK["kernel"]["version"])
     check(version is not None, "Invalid locked kernel version")
@@ -52,11 +59,14 @@ def make_spec(source, profile):
     check(type(rpm_release) is int and rpm_release > 0, "Invalid Yohaku RPM release")
     spec = replace_once(spec, "%define make_build make %{?_lto_args} %{?_smp_mflags}", "%define make_build make %{?_lto_args} %{?_yohaku_cc} %{?_smp_mflags}")
     spec = replace_once(spec, "%define _default_patch_fuzz 2", "%define _default_patch_fuzz 0")
-    spec = replace_once(spec, "%define _build_lto 0", "%define _build_lto " + ("1" if profile == "thinlto" else "0"))
+    spec = replace_once(spec, "%define _build_lto 0", "%define _build_lto " + ("1" if profile != "gcc" else "0"))
     spec = spec.replace("kernel-cachyos%{?_lto_args:-lto}", "kernel-yohaku%{?_lto_args:-lto}")
     release_line = re.findall(r"^Release:[ \t]+%\{_cachyos_release\}\.cachyos\d+%\{\?_lto_args:\.lto\}%\{\?dist\}$", spec, re.M)
     check(len(release_line) == 1, "Upstream RPM release format changed")
-    spec = replace_once(spec, release_line[0], "Release:        " + str(rpm_release) + ".yohaku%{?_lto_args:.lto}%{?dist}")
+    suffix = "." + profile.removeprefix("thinlto-") if pgo else ""
+    spec = replace_once(spec, release_line[0], "Release:        " + str(rpm_release) + ".yohaku%{?_lto_args:.lto}" + suffix + "%{?dist}")
+    if pgo:
+        spec = spec.replace("kernel-yohaku%{?_lto_args:-lto}", "kernel-yohaku-" + profile.removeprefix("thinlto-") + "%{?_lto_args:-lto}")
     spec = replace_once(spec, "Source0:        https://github.com/CachyOS/linux/archive/refs/tags/%{_tag}.tar.gz", "Source0:        linux-source.tar.gz")
     spec = replace_once(spec, "Source1:        https://raw.githubusercontent.com/CachyOS/linux-cachyos/master/linux-cachyos/config", "Source1:        cachyos.config")
     spec = replace_once(spec, "Patch0:         %{_patch_src}/sched/0001-bore-cachy.patch", "Patch0:         bore.patch\nPatch2:         ogc-group-cpus.patch")
@@ -78,6 +88,12 @@ def make_spec(source, profile):
     scripts/config -e FS_VERITY -m DM_VERITY -m NTSYNC -e SCHED_CLASS_EXT
     scripts/config --set-str CONFIG_MODULE_SIG_KEY certs/signing_key.pem
 """
+    if pgo:
+        config += "    scripts/config -e AUTOFDO_CLANG -e DEBUG_INFO_DWARF5 -e PERF_EVENTS\n"
+        if propeller:
+            config += "    scripts/config -e PROPELLER_CLANG\n"
+        else:
+            config += "    scripts/config -d PROPELLER_CLANG\n"
     spec = replace_once(spec, anchor, config + "\n" + anchor)
     assertions = """    for option in MZEN4 CACHY SCHED_BORE SCHED_CLASS_EXT EFI EFI_STUB BTRFS_FS SECURITY_SELINUX MODULE_SIG MODULE_SIG_ALL MODULE_SIG_FORCE SECURITY_LOCKDOWN_LSM LOCK_DOWN_KERNEL_FORCE_INTEGRITY SECONDARY_TRUSTED_KEYRING INTEGRITY_MACHINE_KEYRING LOAD_UEFI_KEYS FS_VERITY; do
         grep -qx "CONFIG_$option=y" .config || { echo "Required CONFIG_$option missing"; exit 1; }
@@ -86,11 +102,26 @@ def make_spec(source, profile):
         grep -Eq "^CONFIG_$option=(y|m)$" .config || { echo "Required CONFIG_$option missing"; exit 1; }
     done
 """
-    if profile == "thinlto":
+    if profile != "gcc":
         assertions += '    grep -qx "CONFIG_LTO_CLANG_THIN=y" .config || exit 1\n'
     else:
         assertions += '    grep -qx "CONFIG_LTO_NONE=y" .config || exit 1\n'
+    if pgo:
+        for option in ("AUTOFDO_CLANG", "DEBUG_INFO_DWARF5", "PERF_EVENTS"):
+            assertions += f'    grep -qx "CONFIG_{option}=y" .config || exit 1\n'
+        if propeller:
+            assertions += '    grep -qx "CONFIG_PROPELLER_CLANG=y" .config || exit 1\n'
+        else:
+            assertions += '    grep -qx "# CONFIG_PROPELLER_CLANG is not set" .config || exit 1\n'
     spec = replace_once(spec, "    diff -u %{SOURCE1} .config || :", assertions + "\n    diff -u %{SOURCE1} .config || :")
+    if afdo_input:
+        spec = replace_once(spec, "Source1:        cachyos.config", "Source1:        cachyos.config\nSource90:       yohaku.afdo")
+        spec = replace_once(spec, "%define make_build make %{?_lto_args} %{?_yohaku_cc} %{?_smp_mflags}", '%define make_build make %{?_lto_args} %{?_yohaku_cc} %{?_smp_mflags} CLANG_AUTOFDO_PROFILE="%{SOURCE90}"')
+    if profile == "thinlto-propeller":
+        spec = replace_once(spec, "Source90:       yohaku.afdo", "Source90:       yohaku.afdo\nSource91:       yohaku_cc_profile.txt\nSource92:       yohaku_ld_profile.txt")
+        spec = replace_once(spec, 'CLANG_AUTOFDO_PROFILE="%{SOURCE90}"', 'CLANG_AUTOFDO_PROFILE="%{SOURCE90}" CLANG_PROPELLER_PROFILE_PREFIX="%{_sourcedir}/yohaku"')
+    if pgo:
+        spec = replace_once(spec, "    %make_build EXTRAVERSION=-%{release}.%{_arch} all", "    %make_build EXTRAVERSION=-%{release}.%{_arch} all\n    install -m 0644 vmlinux %{_topdir}/pgo-vmlinux")
     # Keep the non-Atomic kernel-install path away from an offline rpm-ostree
     # build root. This is a candidate adjustment, tested only by CI initially.
     spec = replace_once(spec, "    if [ ! -e /run/ostree-booted ]; then\n        # rpm-ostree", "    if [ ! -e /run/ostree-booted ] && [ -d /run/systemd/system ]; then\n        # rpm-ostree")
@@ -113,15 +144,37 @@ def fetch_archive(out, preimage):
         epoch = run("git", "show", "-s", "--format=%ct", KERNEL, cwd=tree, capture=True)
         (out.parent.parent / "source-date-epoch").write_bytes(epoch)
 
+def stage_profiles(top, profile, afdo, prefix):
+    check((afdo is not None) == (profile in AFDO_INPUT_PROFILES), "AutoFDO input required only for profile-consuming builds")
+    check((prefix is not None) == (profile == "thinlto-propeller"), "Propeller prefix required only for final Propeller build")
+    if profile not in PGO_PROFILES:
+        return
+    inputs = {}
+    def copy(source, name):
+        path = Path(source).resolve()
+        check(path.is_file() and path.stat().st_size > 0, "Missing or empty profile: " + str(path))
+        data = path.read_bytes()
+        (top / "SOURCES" / name).write_bytes(data)
+        inputs[name] = hashlib.sha256(data).hexdigest()
+    if afdo is not None:
+        copy(afdo, "yohaku.afdo")
+    if prefix is not None:
+        copy(str(prefix) + "_cc_profile.txt", "yohaku_cc_profile.txt")
+        copy(str(prefix) + "_ld_profile.txt", "yohaku_ld_profile.txt")
+    (top / "pgo-inputs.json").write_text(json.dumps({"profile": profile, "kernel_commit": KERNEL, "inputs_sha256": inputs}, indent=2) + "\n")
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--topdir", required=True, type=Path)
-    p.add_argument("--profile", choices=["gcc", "thinlto"], default="gcc")
+    p.add_argument("--profile", choices=PROFILES, default="gcc")
+    p.add_argument("--afdo-profile", type=Path)
+    p.add_argument("--propeller-prefix", type=Path)
     p.add_argument("--fetch-source", action="store_true")
     args = p.parse_args()
     top = args.topdir.resolve()
     for sub in ("SOURCES", "SPECS", "BUILD", "BUILDROOT", "RPMS", "SRPMS"):
         (top / sub).mkdir(parents=True, exist_ok=True)
+    stage_profiles(top, args.profile, args.afdo_profile, args.propeller_prefix)
     data = read_sources()
     before = data["sources/group_cpus.c.before"]
     after = data["sources/group_cpus.c.ogc"]
