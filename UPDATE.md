@@ -131,3 +131,14 @@ sudo yohaku-update --bundle /var/lib/yohaku-update/candidate-XXXX/bundle --confi
 若已安装精确匹配的 NVIDIA 主驱动与 CUDA RPM，则省略显式元数据刷新及远程可用性查询。对于已生成的签名 bundle，`sudo yohaku-update --bundle /var/lib/yohaku-update/candidate-.../bundle --stage --cache-only` 使用 rpm-ostree 缓存模式进行完整 dry-run 与部署。缓存不足时由 rpm-ostree 报错，不自动改为在线安装；可移除 `--cache-only` 重试。缓存模式不保证所有 rpm-ostree 版本完全不联网。签名、部署来源及待启动部署的验证均保持不变。
 
 Fedora 45 本地未签名 kernel-devel 在断网构建容器内先验证 RPM digest，再仅对该 RPM 使用 `rpm -i --replacepkgs --nosignature`；主机及远程仓库签名策略、EFI 与驱动签名验证保持不变。已验证依赖镜像的离线安装失败时直接停止，禁止自动回退联网下载。个人 PGO 流程在 perf 已安装或候选为最终内核时自动使用缓存部署，失败时保留签名 bundle 供重试。
+
+### 仅替换 NVIDIA 驱动（保留已启动内核）
+
+驱动回归对照或后续正式修复版本可使用明确的 `--driver-only` 入口，必须提供当前正在运行的原始候选目录以及目标精确 EVR：
+
+```bash
+sudo yohaku-update --candidate /path/to/booted-candidate --driver-only \\
+  --driver EPOCH:VER-REL.fc45 --kmod EPOCH:VER-REL.fc45 --stage
+```
+
+更新器确认当前内核版本与候选一致，核对已安装 kernel-devel 的 RPM 文件摘要，并执行 devel 完整性校验。复用现有隔离签名管线（包含临时签名内核副本，绝不将其加入驱动替换事务），不重新编译内核或 Legion。只提交 NVIDIA Open 模块及对应用户态请求，验证 pending 部署保留原内核及 Legion RPM，并继续保留 Secure Boot、SELinux 和 MOK。原部署作为回退点。构建或仓库依赖不可用时停止；失败后可用原有 `--bundle ... --stage` 复用已验证产物，无需再次构建。此入口不代表旧驱动已通过实机兼容性或安全验证。

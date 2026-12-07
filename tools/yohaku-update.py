@@ -480,7 +480,18 @@ RUN {dnf} --setopt=install_weak_deps=False install /tmp/kernel-devel.rpm && rm /
     return image
 
 
-def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_source=None):
+def verify_driver_candidate(base, kver, running, devel):
+    require(kver == running, "Driver-only operation requires the exact booted kernel candidate")
+    name = base + "-devel"
+    fmt = "[%{FILENAMES}\\t%{FILEDIGESTS}\\n]"
+    installed = run("rpm", "-q", "--qf", fmt, name, capture=True)
+    supplied = run("rpm", "-qp", "--qf", fmt, devel, capture=True)
+    require(bool(installed.strip()) and sorted(installed.splitlines()) == sorted(supplied.splitlines()),
+            "Candidate kernel-devel differs from the booted deployment")
+    run("rpm", "-V", "--nomtime", "--noscripts", name)
+
+
+def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_source=None, driver_only=False):
     work = Path(tempfile.mkdtemp(prefix="candidate-", dir=STATE))
     print("Persistent build directory:", work, flush=True)
     input_dir, output, context = work / "input", work / "bundle", work / "context"
@@ -488,11 +499,15 @@ def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_sour
         p.mkdir(mode=0o700)
     base, kver = candidate(source, input_dir)
     old = run("uname", "-r", capture=True).strip()
-    verify_version_progression(base, kver, old)
+    devel = input_dir / (base + "-devel-" + kver + ".rpm")
+    if driver_only:
+        require(not include_legion and legion_source is None, "Driver-only operation must preserve Legion")
+        verify_driver_candidate(base, kver, old, devel)
+    else:
+        verify_version_progression(base, kver, old)
     legion_info = None
     if include_legion:
         legion_info = stage_legion_archive(input_dir / "legion-source.tar", legion_source)
-    devel = input_dir / (base + "-devel-" + kver + ".rpm")
     copied_devel = context / "kernel-devel.rpm"
     shutil.copyfile(devel, copied_devel)
     require(sha(copied_devel) == sha(devel), "Copied kernel-devel digest mismatch")
@@ -533,6 +548,7 @@ def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_sour
         "kmod": kmod_evr,
         "legion": legion_info,
         "origin": initial["checksum"],
+        "driver_only": driver_only,
         "sha256": sums,
     }
     (output / "VERIFIED.json").write_text(json.dumps(info, indent=2) + "\n")
@@ -556,6 +572,8 @@ def load_bundle(path):
     require(base == infer_base_from_kver(kver), "Bundle kernel_base does not match release")
     parts = set(kernel_parts(base))
     legion_info = info.get("legion")
+    require(isinstance(info.get("driver_only", False), bool)
+            and not (info.get("driver_only") and legion_info), "Invalid driver-only bundle")
     legion_pkg = "kmod-legion-laptop-" + kver
     expected = parts | {"kmod-nvidia-open-" + kver}
     if legion_info:
@@ -628,6 +646,20 @@ def plan_requests(initial, evr, current_driver, include_legion=False):
     return old, new_drivers
 
 
+def plan_driver_only(initial, base, kver, evr, current_driver):
+    old, drivers = plan_requests(initial, evr, current_driver, include_legion=False)
+    kernel = {name + "-" + kver for name in kernel_parts(base)}
+    require(kernel <= set(old), "Exact booted kernel requests not found")
+    local = initial.get("requested-local-packages", [])
+    legion = {p for p in local if p == "kmod-legion-laptop-yohaku"
+              or p.startswith("kmod-legion-laptop-")}
+    require(len(legion) <= 1, "Multiple Legion requests; refusing driver-only change")
+    old = [p for p in old if p not in kernel]
+    require(sum(p.startswith("kmod-nvidia-open-" + kver + "-") for p in old) == 1,
+            "Open module does not match booted kernel")
+    return old, drivers, kernel | legion
+
+
 def exact_userspace_installed(evr):
     try:
         return all(run("rpm", "-q", "--qf", "%{EPOCH}:%{VERSION}-%{RELEASE}",
@@ -674,9 +706,28 @@ def stage(bundle, initial, cache_only=False):
     require(deployment()["checksum"] == initial["checksum"] == info["origin"], "Booted deployment changed")
     check_boot_space()
     include_legion = bool(info.get("legion"))
-    old, drivers = plan_requests(initial, info["driver"], installed_driver(), include_legion=include_legion)
-    require(info["kernel"] != run("uname", "-r", capture=True).strip(), "Already running this kernel")
-    needs_perf = ".train." in info["kernel"] and not shutil.which("perf")
+    running = run("uname", "-r", capture=True).strip()
+    driver_only = info.get("driver_only", False)
+    preserved = set()
+    if driver_only:
+        require(info["kernel"] == running, "Driver-only bundle does not match running kernel")
+        base = infer_base_from_kver(running)
+        old, drivers, preserved = plan_driver_only(initial, base, running, info["driver"], installed_driver())
+        # The existing isolated pipeline also packages a temporary signed
+        # kernel copy. Never reinstall it in a driver-only transaction.
+        kmod_name = "kmod-nvidia-open-" + running
+        files = [p for p in files if rpm_info(p)[0] == kmod_name]
+        require(len(files) == 1, "Missing verified NVIDIA package")
+        current_kmod = run("rpm", "-q", "--qf", "%{EPOCHNUM}:%{VERSION}-%{RELEASE}",
+                           kmod_name, capture=True).strip()
+        require(drivers or current_kmod != info["kmod"], "Exact NVIDIA driver and kmod already installed")
+        # Preserve the existing kernel/Legion requests and require their
+        # exact package identities in the pending deployment.
+        expected |= preserved
+    else:
+        old, drivers = plan_requests(initial, info["driver"], installed_driver(), include_legion=include_legion)
+        require(info["kernel"] != running, "Already running this kernel")
+    needs_perf = not driver_only and ".train." in info["kernel"] and not shutil.which("perf")
     if cache_only:
         require(not drivers and exact_userspace_installed(info["driver"]) and not needs_perf,
                 "Cache-only staging requires both exact NVIDIA userspace RPMs and any required perf already installed")
@@ -688,7 +739,7 @@ def stage(bundle, initial, cache_only=False):
     running = run("uname", "-r", capture=True).strip()
     # Keep the pre-training fallback, but do not pin every intermediate or
     # normal update. OSTree retains the previous deployment as rollback.
-    if ".train." in info["kernel"] and ".train." not in running:
+    if not driver_only and ".train." in info["kernel"] and ".train." not in running:
         run("ostree", "admin", "pin", "0")
     print("Staging one transaction; no reboot will be performed.", flush=True)
     run(*args)
@@ -702,6 +753,9 @@ def stage(bundle, initial, cache_only=False):
         listing = run("rpm-ostree", "db", "list", pending["checksum"], capture=True)
         installed = {line.strip() for line in listing.splitlines()}
         require(expected <= installed, "Pending package list does not match verified bundle")
+        if driver_only:
+            require(preserved <= set(pending.get("requested-local-packages", [])),
+                    "Driver-only transaction changed kernel or Legion requests")
         for name in (DRIVER, CUDA):
             require(name + "-" + info["driver"] + ".x86_64" in installed, "Wrong NVIDIA userspace version")
         if ".train." in info["kernel"]:
@@ -710,7 +764,7 @@ def stage(bundle, initial, cache_only=False):
             require(not p.startswith("akmod-nvidia-"), "Unexpected akmod in new deployment")
             if p.startswith("kmod-nvidia-"):
                 require(p in expected, "Unexpected NVIDIA kernel module")
-            if include_legion and p.startswith("kmod-legion-laptop"):
+            if (include_legion or driver_only) and p.startswith("kmod-legion-laptop"):
                 require(p in expected, "Unexpected stale Legion kernel module: " + p)
             require(not any(re.match(re.escape(n) + r"-\d", p) for n in STOCK), "Unexpected stock kernel")
     except Exception:
@@ -730,6 +784,8 @@ def main():
     ap.add_argument("--kmod", help="Exact Open akmod EVR; default same as --driver")
     ap.add_argument("--legion-source", type=Path, help="Local LenovoLegionLinux git checkout")
     ap.add_argument("--no-legion", action="store_true", help="Omit LenovoLegionLinux kmod from bundle")
+    ap.add_argument("--driver-only", action="store_true",
+                    help="Use exact booted candidate; replace NVIDIA only and preserve kernel/Legion")
     ap.add_argument("--stage", action="store_true", help="Explicitly create a pending deployment")
     ap.add_argument("--cache-only", action="store_true", help="Stage an existing verified bundle using cached RPMs and metadata; no explicit refresh or availability query")
     ap.add_argument("--configure-nvidia-testing", action="store_true",
@@ -743,6 +799,9 @@ def main():
     require(not args.cache_only or (args.bundle is not None and args.stage),
             "--cache-only requires --bundle --stage")
     require(not (args.no_legion and args.legion_source is not None), "Cannot combine --no-legion and --legion-source")
+    require(not args.driver_only or (args.candidate is not None and args.driver is not None
+                                   and args.legion_source is None),
+            "--driver-only requires --candidate and explicit --driver; preserve Legion")
     os.environ["LC_ALL"] = "C"
     require(os.geteuid() == 0, "Run with sudo")
     STATE.mkdir(mode=0o700, exist_ok=True)
@@ -756,6 +815,8 @@ def main():
             path = configure_testing()
             print("Scoped NVIDIA repository:", path, flush=True)
         if args.candidate:
+            if args.stage:
+                check_boot_space()
             evr = check_driver_evr(args.driver or installed_driver())
             kmod_evr = check_driver_evr(args.kmod or evr)
             require(evr.rsplit("-", 1)[0] == kmod_evr.rsplit("-", 1)[0], "NVIDIA driver and Open module versions differ")
@@ -770,8 +831,9 @@ def main():
                 evr,
                 kmod_evr,
                 initial,
-                include_legion=not args.no_legion,
+                include_legion=not (args.no_legion or args.driver_only),
                 legion_source=args.legion_source,
+                driver_only=args.driver_only,
             )
         else:
             bundle = args.bundle.resolve()

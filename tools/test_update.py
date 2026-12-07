@@ -279,6 +279,35 @@ class BundleTests(unittest.TestCase):
             self.assertIn("LICENSE", names)
             self.assertNotIn("kernel_module/legion-laptop.ko", names)
 
+    def test_driver_only_plan_preserves_kernel_and_legion(self):
+        kver = "7.3.8-2.yohaku.pgo.fc45.x86_64"
+        base = "kernel-yohaku-propeller-lto"
+        current = "3:620.85.02-1.fc45"
+        target = "3:615.78.08-1.fc45"
+        kernel = {n + "-" + kver for n in update.kernel_parts(base)}
+        legion = "kmod-legion-laptop-" + kver + "-0.1.10-2.git68286faa.fc45.x86_64"
+        old_kmod = "kmod-nvidia-open-" + kver + "-3:620.85.02-2.fc45.x86_64"
+        d = {"requested-local-packages": [*kernel, legion, old_kmod],
+             "requested-packages": [n + "-" + current + ".x86_64" for n in (update.DRIVER, update.CUDA)]}
+        old, new, preserved = update.plan_driver_only(d, base, kver, target, current)
+        self.assertEqual(preserved, kernel | {legion})
+        self.assertEqual(set(old), {old_kmod, *d["requested-packages"]})
+        self.assertEqual(new, [n + "-" + target + ".x86_64" for n in (update.DRIVER, update.CUDA)])
+        with self.assertRaisesRegex(RuntimeError, "Exact booted kernel"):
+            update.plan_driver_only(d, base, kver.replace("7.3.8", "7.3.9"), target, current)
+
+    def test_driver_only_candidate_requires_identical_devel(self):
+        base = "kernel-yohaku-propeller-lto"
+        kver = "7.3.8-2.yohaku.pgo.fc45.x86_64"
+        with patch.object(update, "run", side_effect=["/a hash\\n", "/a hash\\n", ""]) as run:
+            update.verify_driver_candidate(base, kver, kver, Path("/candidate/devel.rpm"))
+            self.assertEqual(run.call_args.args, ("rpm", "-V", "--nomtime", "--noscripts", base + "-devel"))
+        with patch.object(update, "run", side_effect=["/a hash1", "/a hash2"]):
+            with self.assertRaisesRegex(RuntimeError, "differs"):
+                update.verify_driver_candidate(base, kver, kver, Path("/candidate/devel.rpm"))
+        with self.assertRaisesRegex(RuntimeError, "exact booted kernel"):
+            update.verify_driver_candidate(base, kver, "other", Path("/candidate/devel.rpm"))
+
     def test_boot_space_guard(self):
         mib = 1024 * 1024
         with tempfile.TemporaryDirectory() as tmp:
