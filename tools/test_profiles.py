@@ -77,6 +77,7 @@ class ProfileTests(unittest.TestCase):
                 )
                 self.assertEqual("pgo-vmlinux" in spec, profile in prepare.PGO_PROFILES)
 
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
     def test_prepare_cli_smoke(self):
         for profile in ("gcc", "thinlto", "thinlto-afdo-train"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as d:

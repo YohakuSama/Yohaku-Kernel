@@ -53,7 +53,7 @@ jobs:
       - name: Parse all six RPM recipes with Fedora 45 rpmspec
         run: |
           docker run --rm -v "$PWD:/work:ro" -w /work fedora:45 bash -ec '
-            dnf -y install rpm-build python3
+            dnf -y install rpm-build python3 git
             command -v rpmspec
             PYTHONDONTWRITEBYTECODE=1 python3 tools/test_profiles.py
           '
