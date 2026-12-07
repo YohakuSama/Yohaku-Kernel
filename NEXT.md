@@ -97,3 +97,7 @@ podman run --rm --network=none \
 ### 工具链构建失败诊断
 
 镜像编译输出保存在 `dist/personal-pgo/<source-lock-id>/builder-build.log` 或 `converter-build.log`，即使构建失败也不会随临时目录删除。Propeller 编译限定两个并发任务，链接和 TableGen 各限制为一个；独立 ccache 缓存复用成功编译的对象。保留原有构建目录和镜像，不执行全局 Podman 清理。遇到 `ninja: build stopped` 时，以日志中首个 `FAILED:`、`error:` 或内存/空间错误为准，而非最后一行退出状态。CI 使用显式 Containerfile 路径并保存失败日志。
+
+### 使用 CI 已验收的转换器（避免在笔记本重复编译 LLVM）
+
+先查看 `.github/workflows/pgo-prebuilt.yml` 的指定 main 分支运行。此任务必须完成真实上游 LBR fixture 的 golden 对比与 module-name 转换后才上传镜像。运行成功后，在本地同步相同源码版本并执行 `python3 scripts/import-pgo-converter.py --run <实际成功的运行 ID>`。导入器要求 GitHub CLI、zstd 和 rootless Podman，核对工作流身份、提交历史、源码锁定、容器配方及归档 SHA-256 和镜像 ID；离线检查工具后才写入现有流程的 converter.image。不会覆盖不同的已冻结转换器。之后正常执行 personal-pgo.py，即复用已导入镜像。公共 fixture 只验证转换器功能，不代替真实内核 LBR 采样。若 CI 失败或未完成，导入器停止，不会自动回退到本机重新编译。

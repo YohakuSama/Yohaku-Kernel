@@ -1,0 +1,110 @@
+name: Yohaku verified Propeller image
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/pgo-prebuilt.yml'
+      - 'scripts/import-pgo-converter.py'
+      - 'scripts/test_import_pgo_converter.py'
+      - 'tools/pgo-converter.Containerfile'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: yohaku-verified-converter-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  converter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PROPELLER_COMMIT: 42aba00f8184ae939e165d7dccacb2178ab48cab
+      IMAGE: yohaku-verified-converter:ci
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify importer
+        run: python3 -m unittest discover -s scripts -p 'test_import_pgo_converter.py' -v
+      - name: Build converter from reviewed source
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          grep -Fx "ARG PROPELLER_COMMIT=$PROPELLER_COMMIT" tools/pgo-converter.Containerfile
+          context=$(mktemp -d)
+          trap 'rm -rf "$context"' EXIT
+          cp tools/pgo-converter.Containerfile "$context/Containerfile"
+          docker build --progress=plain -f "$context/Containerfile" -t "$IMAGE" "$context" 2>&1 | tee converter-build.log
+      - name: Verify real upstream LBR fixture in an offline container
+        run: |
+          set -euo pipefail
+          fixture=$(mktemp -d)
+          output=$(mktemp -d)
+          trap 'rm -rf "$fixture" "$output"' EXIT
+          git init -q "$fixture"
+          git -C "$fixture" fetch --depth=1 --no-tags https://github.com/google/llvm-propeller.git "$PROPELLER_COMMIT"
+          test "$(git -C "$fixture" rev-parse FETCH_HEAD)" = "$PROPELLER_COMMIT"
+          git -C "$fixture" checkout FETCH_HEAD -- propeller/testdata/sample_with_bb_hash.bin \
+            propeller/testdata/sample_with_bb_hash.perfdata \
+            propeller/testdata/sample_with_bb_hash_cc_directives.golden.txt
+          docker run --rm --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev \
+            -v "$fixture/propeller/testdata:/fixture:ro" -v "$output:/output:rw" "$IMAGE" bash -ec '
+            perf --version
+            llvm-profgen --version
+            llvm-profdata --version
+            generate_propeller_profiles --binary=/fixture/sample_with_bb_hash.bin \
+              --profile=/fixture/sample_with_bb_hash.perfdata --profile_type=PERF_LBR \
+              "--propeller_options=write_bb_hash: true" \
+              --cc_profile=/output/golden.cc --ld_profile=/output/golden.ld
+            cmp /output/golden.cc /fixture/sample_with_bb_hash_cc_directives.golden.txt
+            test -s /output/golden.ld
+            generate_propeller_profiles --binary=/fixture/sample_with_bb_hash.bin \
+              --profile=/fixture/sample_with_bb_hash.perfdata --profile_type=PERF_LBR \
+              "--propeller_options=output_module_name: true" \
+              --cc_profile=/output/kernel-style.cc --ld_profile=/output/kernel-style.ld
+            grep -q "^f " /output/kernel-style.cc
+            test -s /output/kernel-style.ld
+          ' 2>&1 | tee converter-fixture.log
+      - name: Package only the tested public converter
+        run: |
+          set -euo pipefail
+          mkdir -p image-artifact
+          docker save "$IMAGE" | zstd -T2 -6 -o image-artifact/converter.tar.zst
+          export IMAGE_ID=$(docker image inspect "$IMAGE" --format '{{.Id}}')
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          def digest(path):
+              with Path(path).open("rb") as fh:
+                  return hashlib.file_digest(fh, "sha256").hexdigest()
+          data = {
+              "schema": 1,
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "propeller_commit": os.environ["PROPELLER_COMMIT"],
+              "recipe_sha256": digest("tools/pgo-converter.Containerfile"),
+              "archive_sha256": digest("image-artifact/converter.tar.zst"),
+              "image_id": os.environ["IMAGE_ID"],
+              "architecture": "amd64",
+              "fixture": "upstream-lbr-golden-and-module-name"
+          }
+          Path("image-artifact/manifest.json").write_text(json.dumps(data, indent=2) + "\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yohaku-verified-converter-amd64
+          path: image-artifact/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: Preserve diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: converter-validation-logs
+          path: |
+            converter-build.log
+            converter-fixture.log
+          if-no-files-found: ignore
+          retention-days: 7
