@@ -298,12 +298,14 @@ def battery_transition():
     return result
 
 
-def deployment_identity():
+def deployment_identity(require_clean=True):
     ds = json.loads(command("rpm-ostree", "status", "--json"))["deployments"]
-    verify(ds and ds[0].get("booted") and not ds[0].get("staged"),
-           "Resolve pending deployments before acceptance")
-    d = ds[0]
-    return {key: d.get(key) for key in ("checksum", "serial", "osname")}
+    booted = [d for d in ds if d.get("booted")]
+    verify(len(booted) == 1, "Cannot uniquely identify the booted deployment")
+    if require_clean:
+        verify(ds[0].get("booted") and not ds[0].get("staged"),
+               "Resolve pending deployments before full acceptance")
+    return {key: booted[0].get(key) for key in ("checksum", "serial", "osname")}
 
 
 def topology():
@@ -332,7 +334,9 @@ def suspend_resume():
 
 
 def journal():
-    lines = command("sudo", "journalctl", "-k", "-b", "--no-pager", "-o", "short-monotonic", "-p", "err").splitlines()
+    lines = [line for line in command("sudo", "journalctl", "-k", "-b", "--no-pager",
+                                      "-o", "short-monotonic", "-p", "err").splitlines()
+             if line.strip() not in ("", "-- No entries --")]
     all_lines = command("sudo", "journalctl", "-k", "-b", "--no-pager", "-o", "short-monotonic").splitlines()
     critical = [i for i, line in enumerate(all_lines) if re.search(
         r"kernel panic|\bBUG:|\bOops:|Call Trace:|WARNING:.*\bat\s|"
@@ -367,7 +371,7 @@ def main():
     if platform.release() != args.expected or not re.fullmatch(r"\d+\.\d+\.\d+-\d+\.yohaku\.(?:pgo|lto\.propeller\.pgo[0-9a-f]{16})\.fc45\.x86_64", args.expected):
         ap.error("Boot the exact final AutoFDO + Propeller kernel before acceptance")
     command("sudo", "-v")
-    report = {"kernel": platform.release(), "deployment": deployment_identity(),
+    report = {"kernel": platform.release(), "deployment": deployment_identity(require_clean=not args.supplemental),
               "scope": ("supplemental checks only; prior acceptance remains unchanged" if args.supplemental else
                         "personal functional acceptance; no game or comparative performance claim"),
               "checks": {}, "benchmark": None}
@@ -397,8 +401,8 @@ def main():
         check("external_module_signatures", lambda: modules(args.expected))
         check("cpu_dual_llc", topology)
         check("gpu", gpu)
-        check("memory_zram", memory)
-        check("storage_luks_btrfs_nvme", storage)
+        check("memory_zram", memory_policy)
+        check("storage_luks_btrfs_nvme", storage_policy)
         check("wifi_bbr3", network)
         check("bluetooth_controller", bluetooth)
         check("ac_thermal_clock", power)
@@ -423,9 +427,11 @@ def main():
             check("mixed_load", workload)
             if checks["mixed_load"]["status"] == "PASS":
                 check("deep_sleep_resume", suspend_resume)
+                check("network_data", network_data)
+                check("battery_transition", battery_transition)
     check("kernel_journal", journal)
     required = ({"memory_policy", "storage_policy", "network_data", "bluetooth_controller", "battery_transition"}
-                if args.supplemental else {"mixed_load", "deep_sleep_resume"})
+                if args.supplemental else {"mixed_load", "deep_sleep_resume", "network_data", "battery_transition"})
     passed = required <= checks.keys() and all(item["status"] == "PASS" for item in checks.values())
     review = checks.get("kernel_journal", {}).get("detail", {})
     needs_review = isinstance(review, dict) and bool(review.get("other_kernel_errors") or review.get("failed_system_units"))

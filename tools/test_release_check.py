@@ -44,6 +44,18 @@ class AcceptanceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Bluetooth: Opcode failed"):
                 check.journal()
 
+    def test_supplemental_identifies_booted_even_with_pending(self):
+        data = '{"deployments":[{"staged":true},{"booted":true,"checksum":"current","serial":1,"osname":"fedora"}]}'
+        with patch.object(check, "command", return_value=data):
+            self.assertEqual(check.deployment_identity(require_clean=False),
+                             {"checksum": "current", "serial": 1, "osname": "fedora"})
+            with self.assertRaisesRegex(RuntimeError, "pending deployments"):
+                check.deployment_identity()
+
+    def test_empty_error_journal_is_not_an_error(self):
+        with patch.object(check, "command", side_effect=["-- No entries --", "boot OK", ""]):
+            self.assertEqual(check.journal()["other_kernel_errors"], [])
+
     def test_journal_does_not_match_debug_as_bug(self):
         with patch.object(check, "command", side_effect=["", "debug: informational message", ""]):
             self.assertEqual(check.journal()["other_kernel_errors"], [])

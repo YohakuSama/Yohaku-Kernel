@@ -2,7 +2,7 @@
 
 面向 **Lenovo Legion Pro 5 2023（AMD Ryzen 9 7945HX + NVIDIA GeForce RTX 4060）** 与 **Fedora Kinoite 45（Atomic / `rpm-ostree`）** 打造的定制 Linux 内核体系，兼顾游戏帧时间稳定性、桌面低延迟响应、编译吞吐、能耗控制、安全强制与原子可回滚性。
 
-当前发布候选（尚待实机验收）：**`0.2.0`（Linux `7.3.8`，`Release: 2.yohaku.fc45`）**，上游基础为 `CachyOS/linux` 标签 `cachyos-7.3.8-1`（精确锁定提交 `6cbeb8c5e34e49a3b4c59e9c9e80cc45d7e0d5a7`）。本仓库在构建阶段不会修改任何宿主机配置或部署树。
+当前发布候选（个人 PGO 已部署，完整验收未通过）：**`0.2.0`（Linux `7.3.8`，`Release: 2.yohaku.fc45`）**，上游基础为 `CachyOS/linux` 标签 `cachyos-7.3.8-1`（精确锁定提交 `6cbeb8c5e34e49a3b4c59e9c9e80cc45d7e0d5a7`）。本仓库在构建阶段不会修改任何宿主机配置或部署树。
 
 ---
 
@@ -17,11 +17,11 @@
   - **AMD 双 CCD 托管中断分组修复**（[sources/ogc-group-cpus.patch](sources/ogc-group-cpus.patch)，源自 AMD / `linux-next` `571864bc195c`）：修复 `lib/group_cpus.c` 在非对称 NUMA/CCD 拓扑下将 NVMe 等 MSI-X 队列漏分配或跨簇错配的问题。
 - **内存管理（16 GiB DDR5 + Fedora `zram0`）**：
   - 禁用 `CONFIG_ZSWAP_DEFAULT_ON`（消除此前 `zswap` + Fedora `zram0` 双重 `zstd` 压缩的 CPU 与内存开销），启用 **MGLRU**（`CONFIG_LRU_GEN_ENABLED=y`）与 `TRANSPARENT_HUGEPAGE_ALWAYS=y`。
-  - **le9uo v1.15 工作集保护**（[sources/mm-le9uo.patch](sources/mm-le9uo.patch)，源自 `firelzrd/le9uo` / `XanMod 7.3.8-xanmod1`）：默认 `anon_min_ratio=15`、`clean_min_ratio=15`，防止 16 GiB 内存下游戏着色器与可执行文件干净页缓存被过早驱逐导致掉帧抖动。
+  - **le9uo v1.15 工作集保护**（[sources/mm-le9uo.patch](sources/mm-le9uo.patch)，源自 `firelzrd/le9uo` / `XanMod 7.3.8-xanmod1`）：默认 `anon_min_ratio=15`、`clean_min_ratio=15`，用于保护匿名页与干净文件页；双硬阈值在内存压力下有提前 OOM 风险，尚无实机 A/B 数据。
 - **存储、LUKS 全盘加密与网络**：
   - **多队列 NVMe 默认电梯修复**（[sources/block-cachy-mq-default.patch](sources/block-cachy-mq-default.patch)）：修复 CachyOS 7.3 `block/elevator.c` 将 32 队列 NVMe 错误挂载单自旋锁 `mq-deadline` 的性能回归，恢复多队列 NVMe 无锁 `[none]` 直通，单队列设备保持 `bfq`。
-  - **LUKS `dm-crypt` 内联加解密**（[sources/dm-crypt-no-workqueue.patch](sources/dm-crypt-no-workqueue.patch) + `CONFIG_CRYPTO_AES_NI_INTEL=y` 内置）：默认启用 `no_read_workqueue` / `no_write_workqueue`（提供 `force_*_workqueue` 回退挂载项），充分发挥 Zen 4 `xts-aes-vaes-avx512` 吞吐并降低 I/O 尾延迟。
-  - **TCP BBRv3 + FQ**：默认启用 `CONFIG_DEFAULT_BBR3=y`（`bbr3`）；内置 `CONFIG_NTSYNC=y`（无需手动配置 `modules-load.d` 即可加速 Wine/Proton 同步原语）。
+  - **LUKS `dm-crypt` 内联加解密**（[sources/dm-crypt-no-workqueue.patch](sources/dm-crypt-no-workqueue.patch) + `CONFIG_CRYPTO_AES_NI_INTEL=y` 内置）：默认启用 `no_read_workqueue` / `no_write_workqueue`（提供 `force_*_workqueue` 回退挂载项），旨在减少工作队列开销；下一版本评估以原生按卷参数替代全局补丁，前提是验证根卷启动配置。
+  - **TCP BBRv3**：默认启用 `CONFIG_DEFAULT_BBR3=y`（`bbr3`），实机默认 qdisc 为 `fq_codel`；内置 `CONFIG_NTSYNC=y`（无需手动配置 `modules-load.d` 即可加速 Wine/Proton 同步原语）。
 - **安全边界与外置驱动兼容**：
   - 强制保留 **UEFI Secure Boot**、`CONFIG_MODULE_SIG_FORCE=y`、`CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y`、**SELinux Enforcing**、`CONFIG_AMD_IOMMU=y`、`FS_VERITY=y` 及禁用 `SLAB_MERGE_DEFAULT`（独立硬化缓存隔离）。
   - 离线容器更新器原生支持 **NVIDIA Open（`akmod-nvidia-open`）** 与 **LenovoLegionLinux（`legion_laptop`）** 双外置模块同步编译、独立离线 MOK 签名、PKCS#7 逐模块验签，并内置 `softdep lenovo_wmi_gamezone pre: legion_laptop` 消除 WMI GameZone 抢占竞态。
@@ -71,4 +71,4 @@ podman run --rm -v "$PWD:/work:Z" -w /work registry.fedoraproject.org/fedora:45 
 
 ## 个人最终优化与实机验收
 
-当前个人主力候选计划为 Zen 4 + ThinLTO + AutoFDO + Propeller。GCC 保留为稳定回退，最终优化版本须由本机真实 LBR 采样生成，不能在公共 CI 中伪造或上传用户的采样数据。参见 [NEXT.md](NEXT.md) 的 `tools/personal-pgo.py` 三次启动流程及 `tools/release-check.py` 单次完整性验收。未取得本机通过报告前，状态仍为发布候选。
+个人最终候选已使用真实 LBR 样本完成 Zen 4 + ThinLTO + AutoFDO + Propeller 构建并启动。14 项实机检查中 13 项通过，内核日志检查未通过；历史记录显示 NVIDIA 翻转超时早于 PGO 构建。GCC 保留为回退。私有样本不上传公共 CI。详见 [EVIDENCE.md](EVIDENCE.md) 第 7 节及 [NEXT.md](NEXT.md) 独立补测入口。完整验收未通过前不发布正式版，不宣称相对 GCC 的性能提升。
