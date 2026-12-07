@@ -3,6 +3,8 @@
 """Tests of generated RPM recipes; no kernel build or fake samples."""
 import hashlib
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +23,7 @@ class ProfileTests(unittest.TestCase):
                 spec = prepare.make_spec(source, profile, input_id)
                 release = next(s for s in spec.splitlines() if s.startswith("Release:"))
                 release = release.replace("%{?_lto_args:.lto}", "" if profile == "gcc" else ".lto")
+                self.assertRegex(release.split(":", 1)[1].strip().replace("%{?dist}", ".fc45"), r"^[0-9A-Za-z._+~^]+$")
                 self.assertNotIn(release, releases)
                 releases.add(release)
                 if input_id:
@@ -32,6 +35,27 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual("Source91:" in spec, profile == "thinlto-propeller")
                 self.assertEqual("scripts/config -e PROPELLER_CLANG" in spec, profile.startswith("thinlto-propeller"))
                 self.assertEqual("pgo-vmlinux" in spec, profile in prepare.PGO_PROFILES)
+    @unittest.skipUnless(shutil.which("rpmspec"), "Fedora rpmspec is not installed")
+    def test_native_rpm_parse(self):
+        source = prepare.read_sources()["sources/cachyos-kernel.spec"]
+        with tempfile.TemporaryDirectory() as d:
+            top = Path(d)
+            names = set()
+            versions = set()
+            for profile in prepare.PROFILES:
+                with self.subTest(profile=profile):
+                    input_id = "0123456789abcdef" if profile in prepare.AFDO_INPUT_PROFILES else None
+                    spec = top / (profile + ".spec")
+                    spec.write_text(prepare.make_spec(source, profile, input_id))
+                    output = subprocess.check_output(["rpmspec", "--define", "fedora 45", "--define", "dist .fc45", "-q", "--srpm", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}\\n", str(spec)], text=True).strip()
+                    name, version = output.split("\t")
+                    self.assertNotIn(name, names)
+                    self.assertNotIn(version, versions)
+                    self.assertTrue(name.startswith("kernel-yohaku"))
+                    self.assertTrue(version.endswith(".fc45"))
+                    names.add(name)
+                    versions.add(version)
+
     def test_input_requirements(self):
         with tempfile.TemporaryDirectory() as d:
             top = Path(d)

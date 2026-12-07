@@ -35,6 +35,13 @@ jobs:
           python3 prepare.py --topdir audit-lto --profile thinlto
           python3 prepare.py --topdir audit-afdo --profile thinlto-afdo-train
           python3 tools/test_profiles.py
+      - name: Parse all six RPM recipes with Fedora RPM
+        run: |
+          docker run --rm -v "$PWD:/work:ro" -w /work fedora:45 bash -ec '
+            dnf -y install rpm-build python3
+            command -v rpmspec
+            PYTHONDONTWRITEBYTECODE=1 python3 tools/test_profiles.py
+          '
       - uses: actions/upload-artifact@v4
         with:
           name: source-audit

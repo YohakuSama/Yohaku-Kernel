@@ -66,7 +66,7 @@ def make_spec(source, profile, input_id=None):
     spec = spec.replace("kernel-cachyos%{?_lto_args:-lto}", "kernel-yohaku%{?_lto_args:-lto}")
     release_line = re.findall(r"^Release:[ \t]+%\{_cachyos_release\}\.cachyos\d+%\{\?_lto_args:\.lto\}%\{\?dist\}$", spec, re.M)
     check(len(release_line) == 1, "Upstream RPM release format changed")
-    suffix = "." + profile.removeprefix("thinlto-") if pgo else ""
+    suffix = "." + profile.removeprefix("thinlto-").replace("-", ".") if pgo else ""
     if afdo_input:
         suffix += ".pgo" + input_id
     spec = replace_once(spec, release_line[0], "Release:        " + str(rpm_release) + ".yohaku%{?_lto_args:.lto}" + suffix + "%{?dist}")
