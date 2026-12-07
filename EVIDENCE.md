@@ -1,5 +1,7 @@
 # Yohaku Kernel 0.2.0（7.3.8-2）独立审查证据与性能验证报告
 
+本报告保留旧签名流程和旧版运行内核的历史验证记录。开源前新增的三阶段隔离签名流程需重新完成端到端验收。下文历史性能数据不是新版内核的实测提升。
+
 本文档记录 `dev/yohaku-7.3.8` 分支从多上游差异研究、缺陷修复、补丁准入、完整 RPM 编译、双外置驱动离线加密验签到实机多维度基准测试的完整证据链，供独立技术审查使用。
 
 ---
@@ -8,7 +10,7 @@
 
 | 编号 | 发现位置 | 缺陷表现与根因 | 修复方案与验证状态 |
 | :--- | :--- | :--- | :--- |
-| 1 | 上游 CachyOS 7.3 `block/elevator.c`（影响运行中的 `7.3.7-1` / `7.3.8-1`） | 当 `CONFIG_CACHY=y && CONFIG_IOSCHED_BFQ=y && !CONFIG_MQ_IOSCHED_DEFAULT_ADIOS` 时，`if (!is_sq) return;` 被错误置于 `#else` 分支内，导致 32 队列 Samsung PM9A1 NVMe 被迫挂载单自旋锁 `mq-deadline`（实机 `/sys/block/nvme0n1/queue/scheduler` 实测为 `[mq-deadline]`），双 CCD 并发 I/O 在 `dd->lock` 上产生跨簇锁争用。 | 引入 [sources/block-cachy-mq-default.patch](sources/block-cachy-mq-default.patch)，使多队列设备直接返回 `[none]`，单队列设备保留 `bfq`。**已通过编译与补丁零偏移校验**。 |
+| 1 | 上游 CachyOS 7.3 `block/elevator.c`（影响运行中的 `7.3.7-1` / `7.3.8-1`） | 当 `CONFIG_CACHY=y && CONFIG_IOSCHED_BFQ=y && !CONFIG_MQ_IOSCHED_DEFAULT_ADIOS` 时，`if (!is_sq) return;` 被错误置于 `#else` 分支内，导致 32 队列 Samsung PM9A1 NVMe 被迫挂载单自旋锁 `mq-deadline`（实机 `/sys/block/nvme0n1/queue/scheduler` 实测为 `[mq-deadline]`），双 CCD 并发 I/O 在 `dd->lock` 上产生跨簇锁争用。 | 引入 [sources/block-cachy-mq-default.patch](sources/block-cachy-mq-default.patch)，使多队列设备直接返回 `[none]`，单队列设备保留 `bfq`。**已通过编译与补丁零 fuzz校验**。 |
 | 2 | `cachyos.config`（影响 `7.3.7-1` / `7.3.8-1`） | 默认开启 `CONFIG_ZSWAP_DEFAULT_ON=y`（`zstd`），而 Fedora Kinoite 45 默认使用 8 GiB `/dev/zram0`（`zstd`），实机 `/sys/module/zswap/parameters/enabled` 为 `Y`，造成匿名页换出路径双重压缩。 | 在 [prepare.py](prepare.py) 与 [build.sh](build.sh) 中显式设置并断言 `# CONFIG_ZSWAP_DEFAULT_ON is not set`，与 Fedora 45 原版对齐。**已通过产物 `.config` 校验**。 |
 | 3 | 16 GiB 内存回收策略 | `platform_profile=performance` 下 `tuned` 将 `vm.swappiness` 设为 `10` 且缺乏干净文件页下限保护，高内存压力下易驱逐游戏着色器与可执行代码缓存。 | 移植 [sources/mm-le9uo.patch](sources/mm-le9uo.patch)（`le9uo` v1.15），默认配置 `ANON_MIN_RATIO=15`、`CLEAN_MIN_RATIO=15`，保留 CachyOS MGLRU 默认参数。**已通过完整编译与配置校验**。 |
 | 4 | Fedora LUKS `dm-crypt` 队列转发 | Kinoite 根分区通过 `rd.luks.uuid` 解锁且 `/etc/crypttab` 为空，未启用 `no_read_workqueue`/`no_write_workqueue`，NVMe 中断完成后需经 `kcryptd` 工作队列二次调度。 | 引入 [sources/dm-crypt-no-workqueue.patch](sources/dm-crypt-no-workqueue.patch) 默认开启内联加解密（保留 `force_*_workqueue` 回退项），并将 `CONFIG_CRYPTO_AES_NI_INTEL=y` 编译进内核镜像。**已通过完整编译**。 |
@@ -22,7 +24,7 @@
 
 本次横向获取并比对了 **CachyOS (`7.3.8-1`)、OGC (`v7.3.6-ogc4`)、XanMod (`7.3.8-xanmod1`)、Linux-zen (`v7.3.8-zen1`)、Liquorix (`7.3-4`)、Linux-TkG、Nobara、Fedora (`7.3.6-300.fc45`)、Linux-hardened (`v6.19.11-hardened1`)、Linux-next (`next-20261204`)、`tip/sched/core`** 的实际源码与配置：
 
-### 已引入补丁清单（全部满足 `--fuzz=0` 零偏移应用）
+### 已引入补丁清单（全部满足 `--fuzz=0` 零 fuzz 应用）
 
 | 补丁文件 | 上游来源与提交/作者 | 许可证 | 作用与硬件针对性依据 |
 | :--- | :--- | :--- | :--- |
@@ -105,7 +107,7 @@
 2. **原生 RPM 规范与隐私隔离**：Fedora 45 `rpm-build-6.1.0`（`rpmspec`）完整解析全部 6 套编译配置；`.nosrc.rpm` 经 `rpm2cpio` 实测零私有 PGO 文件泄露。
 3. **生产级 GCC 与实验级 Clang ThinLTO 全量编译**：完整产出 `dist/gcc`（`7.3.8-2.yohaku.fc45`）与 `dist/thinlto-afdo-train`（`7.3.8-2.yohaku.lto.afdo.train.fc45` + `pgo-vmlinux.zst`）全套 RPM/SRPM 与 SHA-256 清单。
 4. **双外置驱动离线编译与加密验签**：在 `--network=none` 容器中针对 GCC 与 Clang ThinLTO 两套新内核完整跑通 `vmlinuz` `sbsign`/`sbverify`、`kmod-nvidia-open-620.85.02`（5 模块）与 `kmod-legion-laptop-0.1.10` 编译及 `verify-module-signature.py` PKCS#7 验签，且 `plan_requests` 已对宿主机真实 `rpm-ostree status --json` 验证通过。
-5. **自动化测试套件**：`tools/test_profiles.py`、`tools/test_update.py`、`tools/test_pgo.py` 共 **21 项单元测试 100% 通过**。
+5. **自动化测试套件**：`tools/test_profiles.py`、`tools/test_update.py`、`tools/test_pgo.py` 共 历史测试报告为 21 项通过，当前提交以 CI 实际结果为准。
 
 ### B. 实验性功能（需按门禁评估后晋升）
 1. **Clang 23 ThinLTO 构建（`thinlto`）**：已完成全内核与双外置驱动编译验签，代码体积更优，待实机长稳与多游戏对比后可评估是否替代 GCC 成为默认配置。
@@ -118,5 +120,5 @@
    sudo bash tools/install-updater.sh
    sudo yohaku-update --candidate ./dist/gcc --stage
    ```
-2. 重启进入 `7.3.8-2.yohaku.fc45.x86_64`，验证 `/sys/block/nvme0n1/queue/scheduler` 为 `[none]`、`zswap` 为 `N`、`legion_laptop` 与 `nvidia` 正常加载，并运行 `python3 tools/benchmark-suite.py --repeats 5 --output dist/benchmark-host-7.3.8-2-gcc.json` 与已保存的 `dist/benchmark-host-7.3.8-1.json`（及 GRUB 切换至已 Pin 的 Stock Fedora 部署）完成裸机 A/B 对比。
+2. 重启进入 `7.3.8-2.yohaku.fc45.x86_64`，验证 `/sys/block/nvme0n1/queue/scheduler` 为 `[none]`、`zswap` 为 `N`、`legion_laptop` 与 `nvidia` 正常加载，并运行 `python3 tools/benchmark-suite.py --repeats 5 --output dist/benchmark-host-7.3.8-2-gcc.json` 与已保存的 `dist/benchmark-host-7.3.8-1.json`（及 启动管理器切换至已 Pin 的 Stock Fedora 部署）完成裸机 A/B 对比。
 3. 执行一次物理合盖/命令睡眠唤醒测试（`systemctl suspend` -> 唤醒），确认 ACPI `[deep]` S3 恢复后 Wayland、NVIDIA Open、Wi-Fi（MT7922）与 `clocksource=tsc` 无异常。

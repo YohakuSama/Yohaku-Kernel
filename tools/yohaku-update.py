@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from sign_payloads import copy_unsigned_payloads, payload_names
 
 TOOLS = Path(__file__).resolve().parent
 LOCK_PATH = (
@@ -19,6 +20,7 @@ LOCK_PATH = (
     else TOOLS.parent / "sources.lock.json"
 )
 STATE = Path("/var/lib/yohaku-update")
+KEY_RUNTIME = Path("/run")
 KERNEL_BASES = (
     "kernel-yohaku",
     "kernel-yohaku-lto",
@@ -26,13 +28,6 @@ KERNEL_BASES = (
     "kernel-yohaku-afdo-lto",
     "kernel-yohaku-propeller-train-lto",
     "kernel-yohaku-propeller-lto",
-)
-PARTS = (
-    "kernel-yohaku",
-    "kernel-yohaku-core",
-    "kernel-yohaku-modules",
-    "kernel-yohaku-devel",
-    "kernel-yohaku-devel-matched",
 )
 KVER_RE = re.compile(
     r"^(\d+\.\d+\.\d+-\d+)\.yohaku"
@@ -286,17 +281,10 @@ def check_driver_evr(evr):
 
 
 def load_legion_lock():
-    if LOCK_PATH.is_file():
-        data = json.loads(LOCK_PATH.read_text())
-        if "legion" in data:
-            return data["legion"]
-    return {
-        "repository": "https://github.com/johnfanv2/LenovoLegionLinux.git",
-        "version": "0.1.10",
-        "ref": "v0.1.10",
-        "commit": "68286faa1994a2d4ccc57d197cbdf497fab6b395",
-        "license": "GPL-2.0-only",
-    }
+    require(LOCK_PATH.is_file(), "Missing source lock")
+    data = json.loads(LOCK_PATH.read_text())
+    require("legion" in data, "Missing locked Legion source")
+    return data["legion"]
 
 
 def default_legion_candidates():
@@ -307,7 +295,6 @@ def default_legion_candidates():
             candidates.append(Path(pwd.getpwnam(sudo_user).pw_dir) / "LenovoLegionLinux")
         except KeyError:
             pass
-    candidates.append(Path("/var/home/lenovo/LenovoLegionLinux"))
     return candidates
 
 
@@ -337,6 +324,60 @@ def stage_legion_archive(dest_tar, legion_source=None):
             require(got == commit, f"Unexpected fetched Legion commit: {got}")
             run("git", "-C", tmp, "archive", "--format=tar", "-o", dest_tar, commit)
     return {"version": meta["version"], "commit": commit}
+
+
+def run_signing_pipeline(work, input_dir, output, build_image, env_args, include_legion):
+    """Compile, sign, then package with disjoint mounts."""
+    prepared, unsigned, signed = work / "prepared", work / "unsigned", work / "signed"
+    tools_dir, signer_context, certs = work / "tools", work / "signer-context", work / "certs"
+    for directory in (prepared, unsigned, signed, tools_dir, signer_context, certs):
+        directory.mkdir(mode=0o700)
+    for name in ("update-container.sh", "verify-module-signature.py", "sign_payloads.py"):
+        shutil.copyfile(TOOLS / name, tools_dir / name)
+    # No candidate RPM, compiler or third-party driver source in the signing image.
+    (signer_context / "Containerfile").write_text(
+        "FROM registry.fedoraproject.org/fedora:45\n"
+        "RUN dnf -y --refresh install python3 openssl sbsigntools && dnf clean all\n"
+    )
+    signer_iid = signer_context / "image-id"
+    run("podman", "build", "--layers", "--iidfile", signer_iid,
+        "-t", "localhost/yohaku-signer:fc45", signer_context)
+    signer_image = signer_iid.read_text().strip()
+    require(re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", signer_image), "Invalid signer image ID")
+    common = ["podman", "run", "--rm", "--network=none", "--cpus=16",
+              "--security-opt=no-new-privileges", *env_args,
+              "-v", str(input_dir) + ":/input:ro,Z",
+              "-v", str(tools_dir) + ":/tools:ro,Z"]
+    run(*common, "-v", str(prepared) + ":/prepared:Z",
+        build_image, "bash", "/tools/update-container.sh", "prepare")
+    copy_unsigned_payloads(prepared / "unsigned", unsigned, include_legion)
+    for name in ("efi.crt", "public_key.der"):
+        shutil.copyfile(KEYS[name], certs / name)
+    # Keys live in volatile /run, not in the persistent candidate work tree.
+    with tempfile.TemporaryDirectory(prefix="yohaku-keys-", dir=KEY_RUNTIME) as tmp:
+        keydir = Path(tmp)
+        for name in ("efi.key", "private_key.priv", "efi.crt", "public_key.der"):
+            shutil.copyfile(KEYS[name], keydir / name)
+            (keydir / name).chmod(0o600)
+        run("podman", "run", "--rm", "--network=none", "--read-only",
+            "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,mode=1777",
+            "-v", str(unsigned) + ":/unsigned:ro,Z",
+            "-v", str(signed) + ":/signed:Z",
+            "-v", str(keydir) + ":/keys:ro,Z",
+            "-v", str(tools_dir / "sign_payloads.py") + ":/sign_payloads.py:ro,Z",
+            signer_image, "python3", "/sign_payloads.py",
+            *(["--legion"] if include_legion else []))
+    require({p.name for p in signed.iterdir()} == set(payload_names(include_legion)),
+            "Incomplete isolated signing output")
+    # RPM rebuild, compression and verification have public certificates only.
+    run(*common, "-v", str(prepared) + ":/prepared:ro,Z",
+        "-v", str(signed) + ":/signed:ro,Z",
+        "-v", str(certs) + ":/certs:ro,Z",
+        "-v", str(output) + ":/output:Z",
+        build_image, "bash", "/tools/update-container.sh", "package")
+    for directory in (prepared, unsigned, signed, tools_dir, signer_context, certs):
+        shutil.rmtree(directory)
 
 
 def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_source=None):
@@ -387,10 +428,6 @@ RUN dnf -y distro-sync zstd libzstd libzstd-devel && dnf clean all
         booted_deployment(require_clean_pending=False)["checksum"] == initial["checksum"],
         "Booted deployment changed during build",
     )
-    isolated_tools = work / "tools"
-    isolated_tools.mkdir(mode=0o700)
-    for name in ("update-container.sh", "verify-module-signature.py"):
-        shutil.copyfile(TOOLS / name, isolated_tools / name)
     env_args = [
         "-e",
         "KERNEL_BASE=" + base,
@@ -410,31 +447,7 @@ RUN dnf -y distro-sync zstd libzstd libzstd-devel && dnf clean all
             "-e",
             "LEGION_COMMIT=" + legion_info["commit"],
         ]
-    # Bind only copies, not the original key paths; no networking and no privileged container.
-    with tempfile.TemporaryDirectory(prefix="keys-", dir=work) as tmp:
-        keydir = Path(tmp)
-        for name in ("efi.key", "efi.crt", "private_key.priv", "public_key.der"):
-            shutil.copyfile(KEYS[name], keydir / name)
-            (keydir / name).chmod(0o600)
-        run(
-            "podman",
-            "run",
-            "--rm",
-            "--network=none",
-            "--cpus=16",
-            *env_args,
-            "-v",
-            str(input_dir) + ":/input:ro,Z",
-            "-v",
-            str(output) + ":/output:Z",
-            "-v",
-            str(keydir) + ":/keys:ro,Z",
-            "-v",
-            str(isolated_tools) + ":/tools:ro,Z",
-            image,
-            "bash",
-            "/tools/update-container.sh",
-        )
+    run_signing_pipeline(work, input_dir, output, image, env_args, bool(legion_info))
     sums = manifest(output / "SHA256SUMS")
     files = list(output.glob("*.rpm"))
     expected_count = 7 if legion_info else 6
@@ -450,6 +463,9 @@ RUN dnf -y distro-sync zstd libzstd libzstd-devel && dnf clean all
         "sha256": sums,
     }
     (output / "VERIFIED.json").write_text(json.dumps(info, indent=2) + "\n")
+    # Successful builds retain only the verified bundle.
+    shutil.rmtree(input_dir)
+    shutil.rmtree(context)
     print("Verified bundle:", output, flush=True)
     return output
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Disposable offline container only. Never run directly on the host.
+# Offline build/package container. No private keys may be mounted.
 set -euo pipefail
 export LC_ALL=C
 shopt -s nullglob
@@ -8,7 +8,10 @@ shopt -s nullglob
 KERNEL_BASE="${KERNEL_BASE:-kernel-yohaku}"
 LEGION_ENABLED="${LEGION_ENABLED:-0}"
 [[ ! -e /run/ostree-booted ]]
-[[ -d /input && -d /output && -d /keys ]]
+phase="${1:?Specify prepare or package}"
+[[ "$phase" == prepare || "$phase" == package ]]
+[[ -d /input && -d /prepared && ! -e /keys ]]
+nvidia_names=(nvidia nvidia-drm nvidia-modeset nvidia-uvm nvidia-peermem)
 version="${DRIVER_EVR#*:}"
 version="${version%%-*}"
 [[ "$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' akmod-nvidia-open)" == "$KMOD_EVR" ]]
@@ -20,29 +23,63 @@ extract() {
     (cd "$2"; rpm2cpio "$1" | cpio -idm --quiet)
 }
 
+read_module() {
+    case "$1" in
+        *.ko) cat "$1";;
+        *.ko.xz) xz -dc "$1";;
+        *.ko.gz) gzip -dc "$1";;
+        *.ko.zst) zstd -qdc "$1";;
+        *) return 1;;
+    esac
+}
+
+write_module() {
+    case "$2" in
+        *.ko) cat "$1" > "$2";;
+        *.ko.xz) xz -c "$1" > "$2";;
+        *.ko.gz) gzip -n -c "$1" > "$2";;
+        *.ko.zst) zstd -q -c "$1" > "$2";;
+        *) return 1;;
+    esac
+}
+
 # Preserve package identity, scripts, dependency sets and file metadata.
-# Only the EFI image content or one explicit compatibility Provides may change.
+# Only signed payloads and the explicit compatibility Provides may change.
 repack() (
     set -euo pipefail
-    original="$1"; action="$2"; dest="$3"
+    original="$1"; action="$2"; dest="$3"; add_provide="${4:-0}"
     scratch="$(mktemp -d)"
     trap 'rm -rf -- "$scratch"' EXIT
     extract "$original" "$scratch/original"
     cp -a "$scratch/original" "$scratch/payload"
+    : > "$scratch/changed"
     if [[ "$action" == efi ]]; then
         mapfile -t images < <(find "$scratch/payload" -type f -name vmlinuz)
         [[ "${#images[@]}" -eq 1 ]]
         image="${images[0]}"
-        sbsign --key /keys/efi.key --cert /keys/efi.crt --output "$scratch/signed" "$image"
-        sbverify --cert /keys/efi.crt "$scratch/signed"
-        cat "$scratch/signed" > "$image"
+        cmp "$image" /prepared/unsigned/vmlinuz
+        sbverify --cert /certs/efi.crt /signed/vmlinuz
+        cat /signed/vmlinuz > "$image"
+        printf '/%s\n' "${image#"$scratch/payload/"}" >> "$scratch/changed"
+    elif [[ "$action" == nvidia ]]; then
+        for name in "${nvidia_names[@]}"; do
+            mapfile -t modules < <(find "$scratch/payload" -type f -name "$name.ko*")
+            [[ "${#modules[@]}" -eq 1 ]]
+            module="${modules[0]}"
+            read_module "$module" | cmp - "/prepared/unsigned/$name.ko"
+            python3 /tools/verify-module-signature.py "/signed/$name.ko" /certs/public_key.der
+            write_module "/signed/$name.ko" "$module"
+            printf '/%s\n' "${module#"$scratch/payload/"}" >> "$scratch/changed"
+        done
+    else
+        exit 1
     fi
     rpmrebuild --batch --package --spec-only="$scratch/raw.spec" "$original"
-    awk -v payload="$scratch/payload" -v action="$action" -v evr="$KMOD_EVR" '
+    awk -v payload="$scratch/payload" -v action="$action" -v add_provide="$add_provide" -v evr="$KMOD_EVR" '
         /^BuildRoot:/ {next}
         /^Name[[:space:]]*:/ {
             print
-            if (action == "provide") print "Provides: nvidia-kmod = " evr
+            if (add_provide == 1) print "Provides: nvidia-kmod = " evr
             names++
             next
         }
@@ -68,7 +105,7 @@ repack() (
     rpm -K --nosignature "$result"
     identity='%{NAME} %{EPOCHNUM} %{VERSION} %{RELEASE} %{ARCH}'
     [[ "$(rpm -qp --qf "$identity" "$original")" == "$(rpm -qp --qf "$identity" "$result")" ]]
-    diff -u <({ rpm -qp --provides "$original"; if [[ "$action" == provide ]]; then echo "nvidia-kmod = $KMOD_EVR"; fi; } | sort -u) \
+    diff -u <({ rpm -qp --provides "$original"; if [[ "$add_provide" == 1 ]]; then echo "nvidia-kmod = $KMOD_EVR"; fi; } | sort -u) \
         <(rpm -qp --provides "$result" | sort -u)
     for flag in --requires --conflicts --obsoletes --recommends --suggests --supplements --enhances; do
         diff -u <(rpm -qp "$flag" "$original" | sort -u) <(rpm -qp "$flag" "$result" | sort -u)
@@ -79,16 +116,16 @@ repack() (
     fmt='[%{FILENAMES}\t%{FILEMODES}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\t%{FILEFLAGS}\t%{FILELINKTOS}\n]'
     diff -u <(rpm -qp --qf "$fmt" "$original" | sort) <(rpm -qp --qf "$fmt" "$result" | sort)
     fmt='[%{FILENAMES}\t%{FILEDIGESTS}\n]'
+    other_digests() {
+        rpm -qp --qf "$fmt" "$1" | awk -F '\t' 'NR==FNR {skip[$0]=1;next} !($1 in skip)' "$scratch/changed" - | sort
+    }
+    diff -u <(other_digests "$original") <(other_digests "$result")
     if [[ "$action" == efi ]]; then
-        diff -u <(rpm -qp --qf "$fmt" "$original" | grep -v $'/vmlinuz\t' | sort) \
-            <(rpm -qp --qf "$fmt" "$result" | grep -v $'/vmlinuz\t' | sort)
         extract "$result" "$scratch/verify"
         mapfile -t verified < <(find "$scratch/verify" -type f -name vmlinuz)
         [[ "${#verified[@]}" -eq 1 ]]
-        cmp "$scratch/signed" "${verified[0]}"
-        sbverify --cert /keys/efi.crt "${verified[0]}"
-    else
-        diff -u <(rpm -qp --qf "$fmt" "$original" | sort) <(rpm -qp --qf "$fmt" "$result" | sort)
+        cmp /signed/vmlinuz "${verified[0]}"
+        sbverify --cert /certs/efi.crt "${verified[0]}"
     fi
     cp "$result" "$dest/"
 )
@@ -116,11 +153,12 @@ else
     grep -qx 'CONFIG_LTO_CLANG_THIN=y' "${configs[0]}"
     is_clang=1
 fi
-repack "$core" efi /output
-for part in "" -modules -devel -devel-matched; do
-    cp "/input/${KERNEL_BASE}${part}-$KVER.rpm" /output/
-done
-
+if [[ "$phase" == prepare ]]; then
+    [[ ! -e /signed && ! -e /certs && ! -e /output ]]
+    mkdir /prepared/unsigned
+    mapfile -t images < <(find /tmp/config-verify -type f -name vmlinuz)
+    [[ "${#images[@]}" -eq 1 ]]
+    cp "${images[0]}" /prepared/unsigned/vmlinuz
 srpm="$(readlink -f /usr/src/akmods/nvidia-open-kmod.latest)"
 [[ -f "$srpm" ]]
 [[ "$(rpm -qp --qf '%{NAME}' "$srpm")" == nvidia-open-kmod ]]
@@ -135,45 +173,25 @@ rpmbuild \
     --define "_topdir /tmp/nvidia-build" \
     --define "kernels $KVER" \
     --define "_smp_mflags $smp_mflags" \
-    --define "_kmodtool_signmodules 1" \
-    --define "_kmodtool_signmodules_pubkey /keys/public_key.der" \
-    --define "_kmodtool_signmodules_privkey /keys/private_key.priv" \
+    --define "_kmodtool_signmodules 0" \
     --rebuild "$srpm"
 packages=(/tmp/nvidia-build/RPMS/*/kmod-nvidia-open-*.rpm)
 [[ "${#packages[@]}" -eq 1 ]]
 original="${packages[0]}"
 rpm -K --nosignature "$original"
-mkdir -p /output/unverified
-cp "$original" /output/unverified/
-if rpm -qp --provides "$original" | grep -Fx "nvidia-kmod = $KMOD_EVR" >/dev/null; then
-    cp "$original" /output/
-else
-    rpm -q --requires xorg-x11-drv-nvidia | grep -E '^nvidia-kmod([[:space:]]|$)'
-    rpm -q --provides xorg-x11-drv-nvidia | grep -E '^nvidia-open-kmod-common([[:space:]]|$)'
-    rpm -qp --provides "$original" | grep -Fx "nvidia-open-kmod = $KMOD_EVR"
-    repack "$original" provide /output
-fi
-final=(/output/kmod-nvidia-open-*.rpm)
-[[ "${#final[@]}" -eq 1 ]]
-extract "${final[0]}" /tmp/verify
-for name in nvidia nvidia-drm nvidia-modeset nvidia-uvm nvidia-peermem; do
-    mapfile -t modules < <(find /tmp/verify -type f -name "$name.ko*")
-    [[ "${#modules[@]}" -eq 1 ]]
-    module="${modules[0]}"
-    license="$(modinfo -F license "$module")"
-    case "$name" in
-        nvidia-peermem) [[ "$license" == "Dual BSD/GPL" ]] ;;
-        *) [[ "$license" == "Dual MIT/GPL" ]] ;;
-    esac
-    vermagic="$(modinfo -F vermagic "$module")"
-    [[ "${vermagic%% *}" == "$KVER" ]]
-    [[ "$(modinfo -F version "$module")" == "$version" ]]
-    [[ -n "$(modinfo -F sig_key "$module")" ]]
-    python3 /tools/verify-module-signature.py "$module" /keys/public_key.der
-    echo "PASS: $name"
-done
-[[ "$(find /tmp/verify -type f -name 'nvidia*.ko*' | wc -l)" -eq 5 ]]
-
+    cp "$original" /prepared/nvidia.rpm
+    extract "$original" /tmp/unsigned-nvidia
+    for name in "${nvidia_names[@]}"; do
+        mapfile -t modules < <(find /tmp/unsigned-nvidia -type f -name "$name.ko*")
+        [[ "${#modules[@]}" -eq 1 ]]
+        module="${modules[0]}"
+        [[ -z "$(modinfo -F signer "$module")" ]]
+        vermagic="$(modinfo -F vermagic "$module")"
+        [[ "${vermagic%% *}" == "$KVER" ]]
+        [[ "$(modinfo -F version "$module")" == "$version" ]]
+        read_module "$module" > "/prepared/unsigned/$name.ko"
+    done
+    [[ "$(find /tmp/unsigned-nvidia -type f -name 'nvidia*.ko*' | wc -l)" -eq 5 ]]
 if [[ "$LEGION_ENABLED" == "1" ]]; then
     : "${LEGION_VERSION:?}" "${LEGION_COMMIT:?}"
     [[ -f /input/legion-source.tar ]]
@@ -194,10 +212,62 @@ if [[ "$LEGION_ENABLED" == "1" ]]; then
     legion_vermagic="$(modinfo -F vermagic "$legion_ko")"
     [[ "${legion_vermagic%% *}" == "$KVER" ]]
     [[ -z "$(modinfo -F signer "$legion_ko")" ]]
-    "$headers/scripts/sign-file" sha256 /keys/private_key.priv /keys/public_key.der "$legion_ko"
-    [[ -n "$(modinfo -F signer "$legion_ko")" && -n "$(modinfo -F sig_key "$legion_ko")" ]]
-    python3 /tools/verify-module-signature.py "$legion_ko" /keys/public_key.der
-    cp "$legion_work/src/LICENSE" "$legion_work/SOURCES/LICENSE"
+    cp "$legion_ko" /prepared/unsigned/legion-laptop.ko
+    cp "$legion_work/src/LICENSE" /prepared/legion-LICENSE
+fi
+    echo "PASS: unsigned driver build and EFI extraction"
+    exit 0
+fi
+
+[[ -d /signed && -d /certs && -d /output ]]
+repack "$core" efi /output
+for part in "" -modules -devel -devel-matched; do
+    cp "/input/${KERNEL_BASE}${part}-$KVER.rpm" /output/
+done
+original=/prepared/nvidia.rpm
+rpm -K --nosignature "$original"
+add_provide=0
+if ! rpm -qp --provides "$original" | grep -Fx "nvidia-kmod = $KMOD_EVR" >/dev/null; then
+    rpm -q --requires xorg-x11-drv-nvidia | grep -E '^nvidia-kmod([[:space:]]|$)'
+    rpm -q --provides xorg-x11-drv-nvidia | grep -E '^nvidia-open-kmod-common([[:space:]]|$)'
+    rpm -qp --provides "$original" | grep -Fx "nvidia-open-kmod = $KMOD_EVR"
+    add_provide=1
+fi
+repack "$original" nvidia /output "$add_provide"
+final=(/output/kmod-nvidia-open-*.rpm)
+[[ "${#final[@]}" -eq 1 ]]
+extract "${final[0]}" /tmp/verify
+for name in nvidia nvidia-drm nvidia-modeset nvidia-uvm nvidia-peermem; do
+    mapfile -t modules < <(find /tmp/verify -type f -name "$name.ko*")
+    [[ "${#modules[@]}" -eq 1 ]]
+    module="${modules[0]}"
+    license="$(modinfo -F license "$module")"
+    case "$name" in
+        nvidia-peermem) [[ "$license" == "Dual BSD/GPL" ]] ;;
+        *) [[ "$license" == "Dual MIT/GPL" ]] ;;
+    esac
+    vermagic="$(modinfo -F vermagic "$module")"
+    [[ "${vermagic%% *}" == "$KVER" ]]
+    [[ "$(modinfo -F version "$module")" == "$version" ]]
+    [[ -n "$(modinfo -F sig_key "$module")" ]]
+    python3 /tools/verify-module-signature.py "$module" /certs/public_key.der
+    read_module "$module" | cmp - "/signed/$name.ko"
+    echo "PASS: $name"
+done
+[[ "$(find /tmp/verify -type f -name 'nvidia*.ko*' | wc -l)" -eq 5 ]]
+
+if [[ "$LEGION_ENABLED" == "1" ]]; then
+    : "${LEGION_VERSION:?}" "${LEGION_COMMIT:?}"
+    legion_work=/tmp/legion-package
+    mkdir -p "$legion_work"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+    legion_ko="$legion_work/SOURCES/legion-laptop.ko"
+    cp /signed/legion-laptop.ko "$legion_ko"
+    cp /prepared/legion-LICENSE "$legion_work/SOURCES/LICENSE"
+    [[ "$(modinfo -F name "$legion_ko")" == "legion_laptop" ]]
+    [[ "$(modinfo -F license "$legion_ko")" == "GPL" ]]
+    legion_vermagic="$(modinfo -F vermagic "$legion_ko")"
+    [[ "${legion_vermagic%% *}" == "$KVER" ]]
+    python3 /tools/verify-module-signature.py "$legion_ko" /certs/public_key.der
     short_commit="${LEGION_COMMIT:0:8}"
     cat > "$legion_work/SPECS/legion.spec" <<'SPEC'
 %global debug_package %{nil}
@@ -265,4 +335,4 @@ fi
 
 for p in /output/*.rpm; do rpm -K --nosignature "$p"; done
 (cd /output; sha256sum *.rpm > SHA256SUMS; sha256sum -c SHA256SUMS)
-echo "PASS: local EFI, NVIDIA Open, and platform kmod bundle"
+echo "PASS: verified local EFI, NVIDIA Open, and platform kmod bundle"

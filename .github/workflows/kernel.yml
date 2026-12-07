@@ -8,7 +8,7 @@ on:
     paths:
       - 'prepare.py'
       - 'build.sh'
-      - 'tools/test_profiles.py'
+      - 'tools/**'
       - 'sources.lock.json'
       - 'sources/**'
       - '.github/workflows/kernel.yml'
@@ -18,7 +18,7 @@ on:
     paths:
       - 'prepare.py'
       - 'build.sh'
-      - 'tools/test_profiles.py'
+      - 'tools/**'
       - 'sources.lock.json'
       - 'sources/**'
       - '.github/workflows/kernel.yml'
@@ -124,14 +124,21 @@ jobs:
         with:
           path: ${{ runner.temp }}/kernel-ccache
           key: kernel-ccache-v2-${{ runner.arch }}-${{ env.PROFILE }}-${{ hashFiles('sources.lock.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Upload verified candidate artifacts
+      - name: Upload build diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          name: kernel-build-log-${{ env.PROFILE }}
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Upload verified candidate artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
           name: kernel-candidate-${{ env.PROFILE }}
-          if-no-files-found: warn
+          if-no-files-found: error
           path: |
-            build.log
             out/RPMS/
             out/SRPMS/
             out/SHA256SUMS

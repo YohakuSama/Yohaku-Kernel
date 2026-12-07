@@ -1,14 +1,14 @@
 # Yohaku Kernel
 
-面向 **Lenovo Legion Pro 5 2023（AMD Ryzen 9 7945HX + NVIDIA GeForce RTX 4060）** 与 **Fedora Kinoite 45（Atomic / `rpm-ostree`）** 打造的高质量定制 Linux 内核体系，兼顾游戏帧时间稳定性、桌面低延迟响应、编译吞吐、能耗控制、安全强制与原子可回滚性。
+面向 **Lenovo Legion Pro 5 2023（AMD Ryzen 9 7945HX + NVIDIA GeForce RTX 4060）** 与 **Fedora Kinoite 45（Atomic / `rpm-ostree`）** 打造的定制 Linux 内核体系，兼顾游戏帧时间稳定性、桌面低延迟响应、编译吞吐、能耗控制、安全强制与原子可回滚性。
 
-当前锁定基线：**`0.2.0`（Linux `7.3.8`，`Release: 2.yohaku.fc45`）**，上游基础为 `CachyOS/linux` 标签 `cachyos-7.3.8-1`（精确锁定提交 `6cbeb8c5e34e49a3b4c59e9c9e80cc45d7e0d5a7`）。本仓库在构建阶段不会修改任何宿主机配置或部署树。
+当前发布候选（尚待实机验收）：**`0.2.0`（Linux `7.3.8`，`Release: 2.yohaku.fc45`）**，上游基础为 `CachyOS/linux` 标签 `cachyos-7.3.8-1`（精确锁定提交 `6cbeb8c5e34e49a3b4c59e9c9e80cc45d7e0d5a7`）。本仓库在构建阶段不会修改任何宿主机配置或部署树。
 
 ---
 
 ## 核心架构与精选优化
 
-所有源码快照与补丁均在 [sources.lock.json](sources.lock.json) 中按 Git Blob SHA-1 精确锁定，由 [prepare.py](prepare.py) 在构建前执行零偏移（`--fuzz=0`）预检：
+所有源码快照与补丁均在 [sources.lock.json](sources.lock.json) 中按 Git Blob SHA-1 精确锁定，由 [prepare.py](prepare.py) 在构建前执行零 fuzz（`--fuzz=0`）预检：
 
 - **CPU 微架构与双 CCD 调度（Ryzen 9 7945HX Zen 4 16C/32T）**：
   - `CONFIG_MZEN4=y` 启用内核原生 `-march=znver4` 代码生成；`1000 Hz` 时钟滴答 + `PREEMPT` 全抢占动态调度。
@@ -24,7 +24,7 @@
   - **TCP BBRv3 + FQ**：默认启用 `CONFIG_DEFAULT_BBR3=y`（`bbr3`）；内置 `CONFIG_NTSYNC=y`（无需手动配置 `modules-load.d` 即可加速 Wine/Proton 同步原语）。
 - **安全边界与外置驱动兼容**：
   - 强制保留 **UEFI Secure Boot**、`CONFIG_MODULE_SIG_FORCE=y`、`CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y`、**SELinux Enforcing**、`CONFIG_AMD_IOMMU=y`、`FS_VERITY=y` 及禁用 `SLAB_MERGE_DEFAULT`（独立硬化缓存隔离）。
-  - 离线容器更新器原生支持 **NVIDIA Open（`akmod-nvidia-open`）** 与 **LenovoLegionLinux（`legion_laptop`）** 双外置模块同步编译、MOK 私钥签名、PKCS#7 逐模块验签，并内置 `softdep lenovo_wmi_gamezone pre: legion_laptop` 消除 WMI GameZone 抢占竞态。
+  - 离线容器更新器原生支持 **NVIDIA Open（`akmod-nvidia-open`）** 与 **LenovoLegionLinux（`legion_laptop`）** 双外置模块同步编译、独立离线 MOK 签名、PKCS#7 逐模块验签，并内置 `softdep lenovo_wmi_gamezone pre: legion_laptop` 消除 WMI GameZone 抢占竞态。
 
 ---
 
@@ -62,3 +62,9 @@ podman run --rm -v "$PWD:/work:Z" -w /work registry.fedoraproject.org/fedora:45 
 - [sources.lock.json](sources.lock.json)：上游仓库、提交哈希、原始作者与许可证锁定清单。
 
 内核补丁保留各自上游 `GPL-2.0-only` 许可与作者署名；RPM 打包规范衍生自 CachyOS（`GPL-3.0-only`）；本仓库构建与更新工具采用 `GPL-3.0-or-later`（详见 [licenses/](licenses/)）。
+
+## 支持范围与发布状态
+
+本项目针对 Fedora Kinoite 45、x86_64 Zen 4、Lenovo Legion Pro 5 2023 和 NVIDIA Open 驱动环境开发。其他 CPU、发行版、显卡和设备未经验证。GCC 为默认候选，ThinLTO、AutoFDO 和 Propeller 仍为实验配置。当前更新器仅支持已安装 Yohaku 内核且满足 UPDATE.md 前置条件的系统，不能用于 Fedora 原版内核的首次自动安装。首次安装须独立准备已签名的完整内核及驱动包、保留原系统回退部署；在首次安装流程通过验收前不提供通用安装命令。
+
+公开源码不代表正式发布。只有当前提交的 CI 完整构建通过、目标设备签名部署及重启验收完成后，才创建正式版本标签和 Release。CI 候选 RPM 为未进行用户 MOK 签名的构建产物，禁止直接当作已验收的安装包使用。性能数据与验证边界见 EVIDENCE.md。

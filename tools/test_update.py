@@ -207,7 +207,7 @@ class BundleTests(unittest.TestCase):
         kver = "7.3.8-1.yohaku.fc45.x86_64"
         evr = "3:620.85.02-1.fc45"
         local = [
-            *(x + "-" + kver for x in update.PARTS),
+            *(x + "-" + kver for x in update.kernel_parts()),
             "kmod-nvidia-open-" + kver + "-" + evr + ".x86_64",
             "kmod-legion-laptop-yohaku",
             "FlClash-other",
@@ -238,18 +238,73 @@ class BundleTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             update.plan_requests({"requested-local-packages": []}, evr, evr)
 
-    @unittest.skipUnless(Path("/var/home/lenovo/LenovoLegionLinux/.git").exists(), "Local Legion checkout absent")
+    @unittest.skipUnless(shutil.which("git"), "git is not available")
     def test_stage_legion_archive_clean(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tar_path = Path(tmp) / "legion-source.tar"
-            info = update.stage_legion_archive(tar_path, Path("/var/home/lenovo/LenovoLegionLinux"))
-            self.assertEqual(info["version"], "0.1.10")
-            self.assertTrue(tar_path.is_file())
+            root = Path(tmp)
+            repo = root / "source"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / "kernel_module").mkdir()
+            (repo / "kernel_module/legion-laptop.c").write_text("/* fixture */\n")
+            (repo / "LICENSE").write_text("fixture\n")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test",
+                            "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture"], check=True)
+            commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            (repo / "kernel_module/legion-laptop.ko").write_bytes(b"untracked build output")
+            tar_path = root / "legion-source.tar"
+            with patch.object(update, "load_legion_lock", return_value={"version": "0.1.10", "commit": commit}):
+                info = update.stage_legion_archive(tar_path, repo)
+            self.assertEqual(info["commit"], commit)
             with tarfile.open(tar_path) as tf:
                 names = set(tf.getnames())
             self.assertIn("kernel_module/legion-laptop.c", names)
             self.assertIn("LICENSE", names)
             self.assertNotIn("kernel_module/legion-laptop.ko", names)
+
+    def test_signing_pipeline_mount_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, input_dir, output, runtime = (root / n for n in ("work", "input", "output", "run"))
+            for p in (work, input_dir, output, runtime):
+                p.mkdir()
+            keys = {}
+            for name in ("efi.key", "private_key.priv", "efi.crt", "public_key.der"):
+                keys[name] = root / name
+                keys[name].write_bytes(b"test key material")
+            calls = []
+
+            def fake_run(*args, **kwargs):
+                args = [str(a) for a in args]
+                calls.append(args)
+                if args[1] == "build":
+                    Path(args[args.index("--iidfile") + 1]).write_text("sha256:" + "a" * 64)
+                elif args[-1] == "prepare":
+                    dest = work / "prepared/unsigned"
+                    dest.mkdir()
+                    for name in update.payload_names(True):
+                        (dest / name).write_bytes(b"MZfixture" if name == "vmlinuz" else b"\x7fELFfixture")
+                elif "/sign_payloads.py" in args:
+                    for name in update.payload_names(True):
+                        (work / "signed" / name).write_bytes(b"signed fixture")
+
+            with patch.object(update, "KEYS", keys), patch.object(update, "KEY_RUNTIME", runtime), \
+                 patch.object(update, "run", side_effect=fake_run):
+                update.run_signing_pipeline(work, input_dir, output, "build-image", [], True)
+            containers = [args for args in calls if args[1] == "run"]
+            self.assertEqual(len(containers), 3)
+            prepare, sign, package = containers
+            for args in containers:
+                self.assertIn("--network=none", args)
+            self.assertEqual(prepare[-1], "prepare")
+            self.assertEqual(package[-1], "package")
+            self.assertTrue(any(":/keys:ro,Z" in arg for arg in sign))
+            self.assertFalse(any(":/keys" in arg for arg in prepare + package))
+            self.assertFalse(any(":/input" in arg or ":/prepared" in arg for arg in sign))
+            self.assertIn("--read-only", sign)
+            self.assertIn("--cap-drop=ALL", sign)
+            self.assertFalse(any(runtime.iterdir()))
 
 
 if __name__ == "__main__":

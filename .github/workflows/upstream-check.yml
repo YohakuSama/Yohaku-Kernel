@@ -15,6 +15,7 @@ jobs:
           persist-credentials: false
       - name: Verify locked tags and report newer upstream releases
         run: |
+          set -o pipefail
           python3 tools/upstream.py | tee upstream-report.txt
           {
             echo "## Upstream Release & Tag Integrity Audit"

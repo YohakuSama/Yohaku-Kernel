@@ -1,7 +1,31 @@
+# Build and test output
 out/
 out-*/
 dist/
 audit*/
-build*.log
 .ccache/
 __pycache__/
+.pytest_cache/
+*.py[cod]
+*.log
+*.rpm
+benchmark-*.json
+
+# Local performance samples and signing material
+profiles/
+*.perf.data*
+*.afdo
+*.profdata
+*_cc_profile.txt
+*_ld_profile.txt
+keys/
+signing/
+*.key
+*.priv
+*.pem
+*.der
+*.crt
+*.p12
+*.pfx
+.env
+.env.*

@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 target=/usr/local/libexec/yohaku
 install -d -m 0755 "$target" /usr/local/bin
-for name in yohaku-update.py update-container.sh verify-module-signature.py upstream.py pgo-collect.py benchmark-suite.py; do
+for name in yohaku-update.py update-container.sh verify-module-signature.py sign_payloads.py upstream.py pgo-collect.py; do
     install -m 0644 "tools/$name" "$target/$name"
 done
 install -m 0644 sources.lock.json "$target/sources.lock.json"

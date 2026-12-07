@@ -1,6 +1,6 @@
 # Yohaku Kernel 实验性编译优化流水线（ThinLTO / AutoFDO / Propeller）
 
-除默认的 GCC 16（`gcc`）生产配置外，本仓库完整支持基于 **Clang 23 + LLD ThinLTO** 以及利用 Ryzen 9 7945HX（Zen 4 `amd_lbr_v2`）硬件分支采样数据的 **AutoFDO** 与 **Propeller** 多阶段反馈导向优化（PGO）。
+除默认的 GCC 16（`gcc`）生产配置外，本仓库提供实验性基于 **Clang 23 + LLD ThinLTO** 以及利用 Ryzen 9 7945HX（Zen 4 `amd_lbr_v2`）硬件分支采样数据的 **AutoFDO** 与 **Propeller** 多阶段反馈导向优化（PGO）。
 
 ---
 
