@@ -69,7 +69,9 @@ def package_check(kver):
         result = command("rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}.%{ARCH}", name)
         verify(result == kver, f"{name}: {result}")
     names += ["kmod-nvidia-open-" + kver, "kmod-legion-laptop-" + kver]
-    command("sudo", "rpm", "-V", "--noscripts", *names, timeout=600)
+    # OSTree deliberately normalizes file mtimes. Retain every other RPM
+    # verification attribute, including content digests and permissions.
+    command("sudo", "rpm", "-V", "--noscripts", "--nomtime", *names, timeout=600)
     return names
 
 
@@ -223,10 +225,13 @@ def suspend_resume():
 def journal():
     lines = command("sudo", "journalctl", "-k", "-b", "--no-pager", "-o", "cat", "-p", "err").splitlines()
     all_lines = command("sudo", "journalctl", "-k", "-b", "--no-pager", "-o", "cat").splitlines()
-    critical = [line for line in all_lines if re.search(
+    critical = [i for i, line in enumerate(all_lines) if re.search(
         r"kernel panic|BUG:|Oops:|Call Trace|soft lockup|hard lockup|NVRM: Xid|GPU has fallen off|I/O error|"
         r"Hardware Error|machine check|BTRFS.*(?:error|corrupt)|RCU.*stall", line, re.I)]
-    verify(not critical, critical)
+    if critical:
+        context = sorted({j for i in critical
+                          for j in range(max(0, i - 20), min(len(all_lines), i + 41))})
+        raise RuntimeError("\n".join(f"{j + 1}: {all_lines[j]}" for j in context))
     # Other kernel errors need human review; do not silently relabel them as pass.
     failed = command("systemctl", "--failed", "--no-legend", "--plain")
     return {"other_kernel_errors": lines, "failed_system_units": [
