@@ -32,7 +32,7 @@ KERNEL_BASES = (
 )
 KVER_RE = re.compile(
     r"^(\d+\.\d+\.\d+-\d+)\.yohaku"
-    r"(?:\.lto(?:\.(?:afdo|propeller)(?:\.train)?(?:\.pgo[0-9a-f]{16})?)?)?"
+    r"(?:\.lto(?:\.afdo(?:\.train|\.pgo[0-9a-f]{16})|\.prop\.train\.pgo[0-9a-f]{16}|\.propeller\.pgo[0-9a-f]{16})?)?"
     r"\.fc45\.x86_64$"
 )
 KEYS = {
@@ -54,8 +54,8 @@ def kernel_parts(base="kernel-yohaku"):
 
 
 def infer_base_from_kver(kver):
-    require(KVER_RE.fullmatch(kver) is not None, "Invalid Fedora 45 Yohaku kernel release: " + str(kver))
-    if ".yohaku.lto.propeller.train." in kver:
+    require(len(kver) <= 64 and KVER_RE.fullmatch(kver) is not None, "Invalid Fedora 45 Yohaku kernel release: " + str(kver))
+    if ".yohaku.lto.prop.train." in kver:
         return "kernel-yohaku-propeller-train-lto"
     if ".yohaku.lto.propeller." in kver:
         return "kernel-yohaku-propeller-lto"

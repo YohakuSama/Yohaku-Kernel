@@ -28,6 +28,12 @@ class ProfileTests(unittest.TestCase):
                     release.split(":", 1)[1].strip().replace("%{?dist}", ".fc45"),
                     r"^[0-9A-Za-z._+~^]+$",
                 )
+                expanded = release.split(":", 1)[1].strip().replace("%{?dist}", ".fc45")
+                kver = prepare.LOCK["kernel"]["version"] + "-" + expanded + ".x86_64"
+                self.assertLessEqual(len(kver.encode("ascii")), 64, kver)
+                if profile == "thinlto-propeller-train":
+                    self.assertIn(".prop.train.pgo" + input_id, kver)
+                    self.assertNotIn(".propeller.train.", kver)
                 self.assertNotIn(release, releases)
                 releases.add(release)
                 if input_id:
@@ -121,8 +127,31 @@ class ProfileTests(unittest.TestCase):
                     self.assertNotIn(version, versions)
                     self.assertTrue(name.startswith("kernel-yohaku"))
                     self.assertTrue(version.endswith(".fc45"))
+                    self.assertLessEqual(len((version + ".x86_64").encode("ascii")), 64)
                     names.add(name)
                     versions.add(version)
+
+    def test_resume_uts_release_migration(self):
+        source = prepare.read_sources()["sources/cachyos-kernel.spec"]
+        new = prepare.make_spec(source, "thinlto-propeller-train", "0123456789abcdef")
+        old = new.replace(".prop.train.pgo", ".propeller.train.pgo")
+        self.assertNotEqual(old, new)
+        with tempfile.TemporaryDirectory() as d:
+            top = Path(d)
+            original = top / "existing.spec"
+            expected = top / "expected.spec"
+            expected.write_text(new)
+            original.write_text(old + "\n# unrelated change\n")
+            with self.assertRaises(RuntimeError):
+                prepare.reconcile_resume_spec(original, expected, "thinlto-propeller-train")
+            self.assertEqual(original.read_text(), old + "\n# unrelated change\n")
+            original.write_text(old)
+            with self.assertRaises(RuntimeError):
+                prepare.reconcile_resume_spec(original, expected, "thinlto-propeller")
+            prepare.reconcile_resume_spec(original, expected, "thinlto-propeller-train")
+            self.assertEqual(original.read_text(), new)
+            self.assertEqual((top / "existing.spec.pre-uts-fix").read_text(), old)
+            prepare.reconcile_resume_spec(original, expected, "thinlto-propeller-train")
 
     def test_input_requirements(self):
         with tempfile.TemporaryDirectory() as d:

@@ -14,7 +14,7 @@
 | `thinlto` | `kernel-yohaku-lto` | `7.3.8-2.yohaku.lto.fc45.x86_64` | Clang 23 + LLD 全内核 ThinLTO |
 | `thinlto-afdo-train` | `kernel-yohaku-afdo-train-lto` | `7.3.8-2.yohaku.lto.afdo.train.fc45.x86_64` | AutoFDO 硬件采样训练内核（附带 `pgo-vmlinux.zst`） |
 | `thinlto-afdo` | `kernel-yohaku-afdo-lto` | `7.3.8-2.yohaku.lto.afdo.pgo<16hex>.fc45.x86_64` | 注入 `.afdo` 采样数据的 ThinLTO + AutoFDO 优化内核 |
-| `thinlto-propeller-train` | `kernel-yohaku-propeller-train-lto` | `7.3.8-2.yohaku.lto.propeller.train.pgo<16hex>.fc45.x86_64` | 在 AutoFDO 基础上启用基本块节的 Propeller 采样训练内核 |
+| `thinlto-propeller-train` | `kernel-yohaku-propeller-train-lto` | `7.3.8-2.yohaku.lto.prop.train.pgo<16hex>.fc45.x86_64` | 在 AutoFDO 基础上启用基本块节的 Propeller 采样训练内核 |
 | `thinlto-propeller` | `kernel-yohaku-propeller-lto` | `7.3.8-2.yohaku.lto.propeller.pgo<16hex>.fc45.x86_64` | 同时注入 AutoFDO + Propeller CC/LD 布局配置的最终内核 |
 
 隐私与可复现保障：
@@ -109,3 +109,7 @@ podman run --rm --network=none \
 ### 从失败的内核 RPM 编译继续
 
 在原镜像、原训练数据与已经执行过 `%prep` 的构建目录均保留时，显式执行 `python3 tools/personal-pgo.py --configure-nvidia-testing --suspend --resume-build`。脚本对照重新生成的 spec、锁定源码清单、私有配置输入、已准备的内核配置和编译器版本，验证通过才使用 RPM 正常 `-ba --noprep` 续编译；不会跳过打包与验收，也不会删除失败目录。续编译限定四个并发任务。每次保存独立的 `<profile>-build-<timestamp>.log`。存在 RPM 或完整性清单时拒绝续编译，以免覆盖既有成果。若真实编译错误仍存在，应根据日志首个错误修复，不重复盲目尝试。
+
+### 修正 Propeller 训练版本名
+
+Linux UTS_RELEASE 上限为 64 字节。旧 `7.3.8-2.yohaku.lto.propeller.train.pgo<16hex>.fc45.x86_64` 实际为 66 字节；改用 `.lto.prop.train.pgo<16hex>` 后为 61 字节。最终 `.lto.propeller.pgo<16hex>` 保持 60 字节。RPM 包族名、16 位 profile identity、内核源码锁与优化选项均保持不变。`--resume-build` 仅在原 spec 与新 spec 除该 Release 字段之外完全一致时，备份旧 spec 并迁移该字段；之后依照 Kbuild 依赖正常更新版本头并继续编译。全部六种配方均在生成和实际 RPM 展开阶段检查 64 字节限制，拒绝未来超长版本名。

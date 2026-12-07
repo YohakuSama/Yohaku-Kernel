@@ -81,11 +81,15 @@ class BundleTests(unittest.TestCase):
             "7.3.8-2.yohaku.lto.fc45.x86_64": "kernel-yohaku-lto",
             "7.3.8-2.yohaku.lto.afdo.train.fc45.x86_64": "kernel-yohaku-afdo-train-lto",
             "7.3.8-2.yohaku.lto.afdo.pgo0123456789abcdef.fc45.x86_64": "kernel-yohaku-afdo-lto",
-            "7.3.8-2.yohaku.lto.propeller.train.pgo0123456789abcdef.fc45.x86_64": "kernel-yohaku-propeller-train-lto",
+            "7.3.8-2.yohaku.lto.prop.train.pgo0123456789abcdef.fc45.x86_64": "kernel-yohaku-propeller-train-lto",
             "7.3.8-2.yohaku.lto.propeller.pgo0123456789abcdef.fc45.x86_64": "kernel-yohaku-propeller-lto",
         }
         for kver, expected_base in cases.items():
             self.assertEqual(update.infer_base_from_kver(kver), expected_base)
+        for kver in cases:
+            self.assertLessEqual(len(kver.encode("ascii")), 64)
+        with self.assertRaises(RuntimeError):
+            update.infer_base_from_kver("7.3.8-2.yohaku.lto.propeller.train.pgo0123456789abcdef.fc45.x86_64")
         # Upgrade GCC 7.3.8-1 -> 7.3.8-2
         update.verify_version_progression(
             "kernel-yohaku",

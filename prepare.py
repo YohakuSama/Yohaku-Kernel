@@ -116,8 +116,15 @@ def make_spec(source, profile, input_id=None):
     release_line = re.findall(r"^Release:[ \t]+%\{_cachyos_release\}\.cachyos\d+%\{\?_lto_args:\.lto\}%\{\?dist\}$", spec, re.M)
     check(len(release_line) == 1, "Upstream RPM release format changed")
     suffix = "." + profile.removeprefix("thinlto-").replace("-", ".") if pgo else ""
+    if profile == "thinlto-propeller-train":
+        # Linux UTS_RELEASE is limited to 64 bytes, including the distro
+        # and architecture suffix. Keep all 16 hex digits of profile identity.
+        suffix = ".prop.train"
     if afdo_input:
         suffix += ".pgo" + input_id
+    release = str(rpm_release) + ".yohaku" + (".lto" if profile != "gcc" else "") + suffix
+    kver = LOCK["kernel"]["version"] + "-" + release + ".fc45.x86_64"
+    check(len(kver.encode("ascii")) <= 64, f"Kernel release exceeds UTS_RELEASE limit: {kver}")
     spec = replace_once(spec, release_line[0], "Release:        " + str(rpm_release) + ".yohaku%{?_lto_args:.lto}" + suffix + "%{?dist}")
     if pgo:
         spec = spec.replace("kernel-yohaku%{?_lto_args:-lto}", "kernel-yohaku-" + profile.removeprefix("thinlto-") + "%{?_lto_args:-lto}")
@@ -236,6 +243,38 @@ def make_spec(source, profile, input_id=None):
     )
     check("%define _build_nv 1" not in spec, "NVIDIA build must stay disabled until separate signed Open-module validation")
     return spec
+
+
+def reconcile_resume_spec(existing, expected, profile):
+    """Only migrate the exact old overlong Propeller-training Release line."""
+    old = existing.read_text()
+    new = expected.read_text()
+    if old == new:
+        return
+    check(profile == "thinlto-propeller-train", "Prepared RPM recipe differs")
+    # Compare the complete recipe, not just the release token. The only
+    # allowed difference is the name of this unbootable training release.
+    migrated, count = re.subn(
+        r"(?m)^(Release:[ \t]+[^\n]*?)\.propeller\.train\.pgo([0-9a-f]{16}%\{\?dist\})$",
+        r"\1.prop.train.pgo\2", old)
+    check(count == 1 and migrated == new, "Prepared RPM recipe differs beyond the approved UTS_RELEASE fix")
+    backup = existing.with_name(existing.name + ".pre-uts-fix")
+    if backup.exists():
+        check(backup.read_text() == old, "Existing pre-fix recipe backup differs")
+    else:
+        with backup.open("x", encoding="utf-8") as handle:
+            handle.write(old)
+    # Replace atomically, preserving the already-prepared kernel tree.
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=existing.parent,
+                                     prefix=".recipe-", delete=False) as handle:
+        temp = Path(handle.name)
+        handle.write(new)
+    try:
+        temp.chmod(existing.stat().st_mode & 0o777)
+        temp.replace(existing)
+    finally:
+        temp.unlink(missing_ok=True)
+    print("PASS: migrated only the overlong Propeller training RPM Release; old recipe saved")
 
 
 def verify_full_patch_stack(tree, commit):

@@ -57,7 +57,6 @@ if [[ "$resume" == 1 ]]; then
         fi
     fi
     python3 prepare.py "${check_args[@]}"
-    cmp "$scratch/SPECS/kernel-yohaku.spec" "$top/SPECS/kernel-yohaku.spec"
     cmp "$scratch/pgo-inputs.json" "$top/pgo-inputs.json"
     if [[ -f "$top/pgo-inputs.initial.json" ]]; then
         cmp "$top/pgo-inputs.initial.json" "$top/pgo-inputs.json"
@@ -76,7 +75,14 @@ if [[ "$resume" == 1 ]]; then
     fi
     grep -qx 'CONFIG_ANON_MIN_RATIO=15' "$config"
     grep -qx 'CONFIG_CLEAN_MIN_RATIO=15' "$config"
-    echo "PASS: original recipe, source lock, profile inputs and prepared configuration"
+    python3 - "$top/SPECS/kernel-yohaku.spec" "$scratch/SPECS/kernel-yohaku.spec" "$profile" <<'PY'
+import sys
+from pathlib import Path
+from prepare import reconcile_resume_spec
+reconcile_resume_spec(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
+PY
+    cmp "$scratch/SPECS/kernel-yohaku.spec" "$top/SPECS/kernel-yohaku.spec"
+    echo "PASS: verified recipe, source lock, profile inputs and prepared configuration"
     rm -rf -- "$scratch"
     trap - EXIT
 elif [[ "$resume" != 0 ]]; then
@@ -104,6 +110,16 @@ case "$profile" in
         fi;;
 esac
 spec="$top/SPECS/kernel-yohaku.spec"
+# Check the exact RPM-expanded uname, not the unexpanded spec macro.
+# Kbuild includes the target architecture in EXTRAVERSION.
+release="$(rpmspec -q --srpm --qf '%{VERSION}-%{RELEASE}' "$spec")"
+arch="$(rpm --eval '%{_arch}')"
+kver="$release.$arch"
+if (( ${#kver} > 64 )); then
+    printf 'ERROR: kernel release has %s characters (limit 64): %s\n' "${#kver}" "$kver" >&2
+    exit 1
+fi
+echo "PASS: RPM-expanded UTS_RELEASE length ${#kver}/64: $kver"
 if [[ "${YOHAKU_SKIP_BUILDDEP:-0}" != 1 ]]; then
     dnf -y builddep "$spec"
     packages=(zstd libzstd libzstd-devel)

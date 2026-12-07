@@ -83,7 +83,7 @@ def verify_build(root, profile, inputs):
     release = (root / "pgo-kernel-release.txt").read_text().strip()
     patterns = {
         PROFILES[0]: r"\.yohaku\.lto\.afdo\.train\.fc45\.x86_64$",
-        PROFILES[1]: r"\.yohaku\.lto\.propeller\.train\.pgo[0-9a-f]{16}\.fc45\.x86_64$",
+        PROFILES[1]: r"\.yohaku\.lto\.prop\.train\.pgo[0-9a-f]{16}\.fc45\.x86_64$",
         PROFILES[2]: r"\.yohaku\.lto\.propeller\.pgo[0-9a-f]{16}\.fc45\.x86_64$",
     }
     require(re.search(patterns[profile], release), "Unexpected training/final release")
@@ -301,7 +301,7 @@ def convert(state, train, raw, outputs, converter, *arguments):
 def step_for(kver):
     if re.search(r"\.yohaku\.lto\.propeller\.pgo[0-9a-f]{16}\.fc45\.x86_64$", kver):
         return "accept"
-    if ".lto.propeller.train." in kver:
+    if ".lto.prop.train." in kver:
         return "propeller"
     if ".lto.afdo.train." in kver:
         return "afdo"
