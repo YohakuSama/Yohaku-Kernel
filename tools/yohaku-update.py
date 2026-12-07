@@ -381,6 +381,96 @@ def run_signing_pipeline(work, input_dir, output, build_image, env_args, include
         shutil.rmtree(directory)
 
 
+DRIVER_BUILD_PACKAGES = (
+    "gcc", "gcc-c++", "make", "patch", "binutils", "bc", "bison", "flex",
+    "perl", "elfutils-libelf-devel", "openssl-devel", "kmod", "kmodtool",
+    "dwarves", "pciutils", "dnf5-plugins", "zstd", "libzstd", "libzstd-devel",
+    "sbsigntools", "rpmrebuild", "rpm-build", "cpio", "diffutils",
+    "findutils", "python3", "openssl", "xz", "gzip", "tar",
+)
+
+
+def driver_image_packages(base):
+    return DRIVER_BUILD_PACKAGES + (() if base == "kernel-yohaku" else ("clang", "lld", "llvm"))
+
+
+def compatible_driver_image(tag, base, evr, kmod_evr):
+    """Only use a local root-owned image with exact NVIDIA packages and tools."""
+    try:
+        iid = run("podman", "image", "inspect", "--format", "{{.Id}}", tag, capture=True).strip()
+        require(re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", iid), "Invalid local image ID")
+        run("podman", "run", "--rm", "--pull=never", "--network=none",
+            "--security-opt=no-new-privileges", iid, "bash", "-ec", r'''
+. /etc/os-release
+[[ "$ID" == fedora && "$VERSION_ID" == 45 && "$(uname -m)" == x86_64 ]]
+driver="$1"; kmod="$2"; shift 2
+[[ "$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' xorg-x11-drv-nvidia)" == "$driver" ]]
+[[ "$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' akmod-nvidia-open)" == "$kmod" ]]
+srpm="$(readlink -f /usr/src/akmods/nvidia-open-kmod.latest)"
+[[ -f "$srpm" && "$(rpm -qp --qf '%{NAME}' "$srpm")" == nvidia-open-kmod ]]
+[[ "$(rpm -qp --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' "$srpm")" == "$kmod" ]]
+rpm -q "$@" >/dev/null
+[[ "$(rpm -q --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' zstd libzstd libzstd-devel | sort -u | wc -l)" -eq 1 ]]
+''', "check-driver-image", evr, kmod_evr, *driver_image_packages(base))
+        return iid
+    except (subprocess.CalledProcessError, RuntimeError, OSError):
+        return None
+
+
+def prepare_driver_image(context, base, kver, old, evr, kmod_evr):
+    """Reuse an exact previous driver toolchain; install only new kernel-devel."""
+    image = "localhost/yohaku-update:" + kver
+    old_image = "localhost/yohaku-update:" + old
+    for tag in dict.fromkeys((image, old_image)):
+        prior = compatible_driver_image(tag, base, evr, kmod_evr)
+        if not prior:
+            continue
+        # A candidate may have the same NEVRA but different content. Always
+        # reinstall the verified devel RPM, even when the target tag exists.
+        # Existing packages from other kernel families remain harmless.
+        print("Reusing verified NVIDIA dependency image:", tag, flush=True)
+        (context / "Containerfile").write_text(
+            f"FROM {prior}\n"
+            "COPY kernel-devel.rpm /tmp/kernel-devel.rpm\n"
+            "RUN rpm -i --replacepkgs /tmp/kernel-devel.rpm && rm /tmp/kernel-devel.rpm\n"
+        )
+        try:
+            run("podman", "build", "--layers", "--pull=never", "--network=none",
+                "-t", image, context)
+        except subprocess.CalledProcessError:
+            print("Offline devel installation failed; trying other local image or cached online dependencies.", flush=True)
+            continue
+        return image
+
+    # No compatible local image. Keep the common dependency layer independent
+    # of the candidate RPM, and persist downloaded packages across failed RUNs.
+    cache = STATE / "driver-dnf-cache"
+    cache.mkdir(mode=0o700, exist_ok=True)
+    require(cache.is_dir() and not cache.is_symlink() and cache.stat().st_uid == 0
+            and cache.stat().st_mode & 0o077 == 0, "Unsafe driver download cache")
+    dnf = "dnf -y --setopt=keepcache=True --setopt=max_parallel_downloads=8"
+    packages = " ".join(driver_image_packages(base))
+    dockerfile = f"""FROM registry.fedoraproject.org/fedora:45
+RUN {dnf} --refresh distro-sync && {dnf} install \\
+ https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-45.noarch.rpm \\
+ https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-45.noarch.rpm
+RUN {dnf} install fedora-workstation-repositories
+ARG DRIVER_EVR
+ARG KMOD_EVR
+RUN {dnf} --refresh --enablerepo=rpmfusion-nonfree-nvidia-driver --enablerepo=rpmfusion-nonfree-updates-testing --setopt=install_weak_deps=False install \\
+ akmod-nvidia-open-$KMOD_EVR.x86_64 xorg-x11-drv-nvidia-$DRIVER_EVR.x86_64 {packages}
+RUN {dnf} distro-sync zstd libzstd libzstd-devel
+COPY kernel-devel.rpm /tmp/kernel-devel.rpm
+RUN {dnf} --setopt=install_weak_deps=False install /tmp/kernel-devel.rpm && rm /tmp/kernel-devel.rpm
+"""
+    (context / "Containerfile").write_text(dockerfile)
+    print("No compatible local driver image; using persistent DNF cache:", cache, flush=True)
+    run("podman", "build", "--layers", "--volume", str(cache) + ":/var/cache/libdnf5:Z",
+        "--build-arg", "DRIVER_EVR=" + evr, "--build-arg", "KMOD_EVR=" + kmod_evr,
+        "-t", image, context)
+    return image
+
+
 def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_source=None):
     work = Path(tempfile.mkdtemp(prefix="candidate-", dir=STATE))
     print("Persistent build directory:", work, flush=True)
@@ -394,37 +484,7 @@ def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_sour
     if include_legion:
         legion_info = stage_legion_archive(input_dir / "legion-source.tar", legion_source)
     shutil.copyfile(input_dir / (base + "-devel-" + kver + ".rpm"), context / "kernel-devel.rpm")
-    clang_pkgs = " clang lld llvm" if base != "kernel-yohaku" else ""
-    # Build networked dependency image BEFORE giving a container access to signing keys.
-    dockerfile = f"""FROM registry.fedoraproject.org/fedora:45
-COPY kernel-devel.rpm /tmp/kernel-devel.rpm
-RUN dnf -y --refresh distro-sync && dnf -y install \\
- https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-45.noarch.rpm \\
- https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-45.noarch.rpm
-RUN dnf -y install fedora-workstation-repositories
-ARG DRIVER_EVR
-ARG KMOD_EVR
-RUN dnf -y --refresh --enablerepo=rpmfusion-nonfree-nvidia-driver --enablerepo=rpmfusion-nonfree-updates-testing --setopt=install_weak_deps=False install \\
- /tmp/kernel-devel.rpm akmod-nvidia-open-$KMOD_EVR.x86_64 xorg-x11-drv-nvidia-$DRIVER_EVR.x86_64 \\
- gcc gcc-c++{clang_pkgs} make patch binutils bc bison flex perl elfutils-libelf-devel openssl-devel \\
- kmod kmodtool dwarves pciutils dnf5-plugins zstd libzstd libzstd-devel \\
- sbsigntools rpmrebuild rpm-build cpio diffutils findutils python3 openssl xz gzip tar
-RUN dnf -y distro-sync zstd libzstd libzstd-devel && dnf clean all
-"""
-    (context / "Containerfile").write_text(dockerfile)
-    image = "localhost/yohaku-update:" + kver
-    run(
-        "podman",
-        "build",
-        "--layers",
-        "--build-arg",
-        "DRIVER_EVR=" + evr,
-        "--build-arg",
-        "KMOD_EVR=" + kmod_evr,
-        "-t",
-        image,
-        context,
-    )
+    image = prepare_driver_image(context, base, kver, old, evr, kmod_evr)
     require(
         booted_deployment(require_clean_pending=False)["checksum"] == initial["checksum"],
         "Booted deployment changed during build",

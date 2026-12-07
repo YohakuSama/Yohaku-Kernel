@@ -267,6 +267,50 @@ class BundleTests(unittest.TestCase):
             self.assertIn("LICENSE", names)
             self.assertNotIn("kernel_module/legion-laptop.ko", names)
 
+    def test_driver_image_reuses_previous_toolchain_offline(self):
+        old = "7.3.8-2.yohaku.lto.afdo.train.fc45.x86_64"
+        new = "7.3.8-2.yohaku.lto.prop.train.pgo0123456789abcdef.fc45.x86_64"
+        with tempfile.TemporaryDirectory() as tmp:
+            context = Path(tmp)
+            with patch.object(update, "compatible_driver_image", side_effect=[None, "sha256:" + "a" * 64]), \
+                 patch.object(update, "run") as run:
+                self.assertEqual(update.prepare_driver_image(context, "kernel-yohaku-propeller-train-lto",
+                                 new, old, "3:620.85.02-1.fc45", "3:620.85.02-2.fc45"),
+                                 "localhost/yohaku-update:" + new)
+                self.assertIn("--network=none", run.call_args.args)
+                self.assertIn("--pull=never", run.call_args.args)
+                recipe = (context / "Containerfile").read_text()
+                self.assertIn("rpm -i --replacepkgs", recipe)
+                self.assertNotIn("dnf", recipe)
+
+    def test_driver_image_rejects_incompatible_packages(self):
+        with patch.object(update, "run", side_effect=["sha256:" + "a" * 64,
+                subprocess.CalledProcessError(1, ["podman", "run"])]) as run:
+            self.assertIsNone(update.compatible_driver_image("localhost/yohaku-update:test",
+                              "kernel-yohaku-lto", "3:620.85.02-1.fc45", "3:620.85.02-2.fc45"))
+            self.assertIn("--network=none", run.call_args.args)
+            self.assertIn("clang", run.call_args.args)
+
+    def test_driver_dependency_layer_precedes_kernel_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            context = root / "context"
+            context.mkdir()
+            with patch.object(update, "STATE", root), patch.object(update.os, "getuid", return_value=root.stat().st_uid), \
+                 patch.object(update, "compatible_driver_image", return_value=None), patch.object(update, "run") as run:
+                # The production cache must be root-owned. CI may run unprivileged.
+                cache = root / "driver-dnf-cache"
+                cache.mkdir(mode=0o700)
+                if cache.stat().st_uid != 0:
+                    self.skipTest("root-owned cache requires root")
+                update.prepare_driver_image(context, "kernel-yohaku-lto", "new", "old",
+                                            "3:620.85.02-1.fc45", "3:620.85.02-2.fc45")
+                recipe = (context / "Containerfile").read_text()
+                self.assertLess(recipe.index("akmod-nvidia-open-$KMOD_EVR"), recipe.index("COPY kernel-devel.rpm"))
+                self.assertIn("keepcache=True", recipe)
+                self.assertNotIn("dnf clean all", recipe)
+                self.assertIn(str(cache) + ":/var/cache/libdnf5:Z", run.call_args.args)
+
     def test_signing_pipeline_mount_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

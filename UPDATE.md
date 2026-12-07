@@ -123,3 +123,7 @@ sudo yohaku-update --bundle /var/lib/yohaku-update/candidate-XXXX/bundle --confi
 ```
 
 将路径换成实际输出的 bundle。旧 bundle 仅在来源部署 checksum 未改变且全部校验通过时复用，不需要再次编译外置驱动。
+
+### 驱动构建缓存与离线复用
+
+升级时优先检查当前或目标内核对应的本地驱动构建镜像：Fedora 45 x86_64、精确 NVIDIA/akmod EVR、源码 SRPM、必要工具链和一致的 ZSTD 版本必须通过检查。复用时在断网容器中仅安装经过校验的新 kernel-devel RPM。无法复用才联网构建，公共依赖层位于 COPY kernel-devel.rpm 前，DNF 下载缓存保留在 root 专用的 `/var/lib/yohaku-update/driver-dnf-cache`。驱动仍按新内核重新编译，独立签名和所有原有校验不变。
