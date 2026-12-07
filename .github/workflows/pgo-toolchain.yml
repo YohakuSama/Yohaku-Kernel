@@ -1,0 +1,71 @@
+name: Yohaku PGO toolchain
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/pgo-builder.Containerfile'
+      - 'tools/pgo-converter.Containerfile'
+      - 'tools/pgo-collect.py'
+      - 'tools/personal-pgo.py'
+      - 'prepare.py'
+      - 'sources.lock.json'
+      - 'sources/**'
+      - '.github/workflows/pgo-toolchain.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: yohaku-pgo-toolchain-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  images:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [builder, converter]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare disposable runner disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h "$PWD"
+      - name: Build frozen-source Fedora image
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          context=$(mktemp -d)
+          trap 'rm -rf "$context"' EXIT
+          cp "tools/pgo-$IMAGE.Containerfile" "$context/Containerfile"
+          if [[ "$IMAGE" == builder ]]; then
+            cp prepare.py sources.lock.json "$context/"
+            cp -a sources "$context/"
+          fi
+          docker build -t "yohaku-pgo:$IMAGE" "$context"
+      - name: Verify offline tool availability
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          if [[ "$IMAGE" == builder ]]; then
+            docker run --rm --network=none "yohaku-pgo:$IMAGE" bash -ec '
+              rpm -q zstd libzstd libzstd-devel gcc clang lld llvm rust
+              clang --version
+              ld.lld --version
+              llvm-profdata --version
+            '
+          else
+            docker run --rm --network=none "yohaku-pgo:$IMAGE" bash -ec '
+              perf --version
+              llvm-profgen --version
+              llvm-profdata --version
+              help=$(generate_propeller_profiles --helpfull 2>&1 || true)
+              grep -q cc_profile <<< "$help"
+              grep -q ld_profile <<< "$help"
+              grep -q propeller_options <<< "$help"
+            '
+          fi

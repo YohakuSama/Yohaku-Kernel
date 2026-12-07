@@ -22,7 +22,10 @@ def read_repositories(directories=REPO_DIRS):
     for directory in directories:
         for path in sorted(directory.glob("*.repo")):
             parser = configparser.ConfigParser(interpolation=None, strict=False)
-            parser.read(path, encoding="utf-8")
+            try:
+                parser.read(path, encoding="utf-8")
+            except configparser.Error as exc:
+                raise RuntimeError("Invalid repository configuration: " + str(path)) from exc
             for name in parser.sections():
                 if name not in repos:
                     repos[name] = dict(parser[name])
