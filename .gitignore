@@ -1,4 +1,7 @@
 out/
+out-*/
+dist/
 audit*/
-build.log
+build*.log
+.ccache/
 __pycache__/

@@ -1,0 +1,55 @@
+From 6e7c77f53a96e5d58c427322c5193c14ea152d7b Mon Sep 17 00:00:00 2001
+From: Yohaku Kernel <noreply@yohaku.local>
+Date: Mon, 7 Dec 2026 11:05:42 +0800
+Subject: [PATCH] dm-crypt: bypass read/write workqueues by default with
+ opt-out flags
+
+Queueing all crypto operations through kcryptd workqueues adds context
+switches and cross-core cache bouncing on modern NVMe SSDs with hardware
+SIMD AES-XTS acceleration (such as Zen 4 VAES-AVX512). Enable
+DM_CRYPT_NO_READ_WORKQUEUE and DM_CRYPT_NO_WRITE_WORKQUEUE before parsing
+optional table arguments, and add force_read_workqueue/force_write_workqueue
+options so callers can explicitly restore workqueue execution if needed.
+
+Based on Cloudflare's dm-crypt workqueue analysis and the equivalent
+default in Linux-zen (v7.3.8-zen1) and XanMod (7.3.8-xanmod1).
+
+Link: https://blog.cloudflare.com/speeding-up-linux-disk-encryption/
+SPDX-License-Identifier: GPL-2.0-only
+---
+ drivers/md/dm-crypt.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/md/dm-crypt.c b/drivers/md/dm-crypt.c
+index df1a4d0..691fc0b 100644
+--- a/drivers/md/dm-crypt.c
++++ b/drivers/md/dm-crypt.c
+@@ -3119,6 +3119,10 @@ static int crypt_ctr_optional(struct dm_target *ti, unsigned int argc, char **ar
+ 			set_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags);
+ 		else if (!strcasecmp(opt_string, "no_write_workqueue"))
+ 			set_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags);
++		else if (!strcasecmp(opt_string, "force_read_workqueue"))
++			clear_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags);
++		else if (!strcasecmp(opt_string, "force_write_workqueue"))
++			clear_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags);
+ 		else if (sscanf(opt_string, "integrity:%u:", &val) == 1) {
+ 			if (val == 0 || val > MAX_TAG_SIZE) {
+ 				ti->error = "Invalid integrity arguments";
+@@ -3231,6 +3235,14 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
+ 	crypt_calculate_pages_per_client();
+ 	spin_unlock(&dm_crypt_clients_lock);
+ 
++	/*
++	 * Bypass kcryptd read/write workqueues by default to avoid double-queueing
++	 * and cross-CCD context-switch overhead on NVMe + VAES-AVX512 LUKS roots.
++	 * Explicit force_read_workqueue/force_write_workqueue options can override.
++	 */
++	set_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags);
++	set_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags);
++
+ 	/* Optional parameters need to be read before cipher constructor */
+ 	if (argc > 5) {
+ 		ret = crypt_ctr_optional(ti, argc - 5, &argv[5]);
+-- 
+2.56.1
+

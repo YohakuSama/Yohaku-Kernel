@@ -3,6 +3,7 @@
 # Run in a disposable Fedora 45 build environment, never on the Kinoite host.
 set -euo pipefail
 cd "$(dirname "$0")"
+[[ ! -e /run/ostree-booted ]] || { echo "Refusing to build directly on an Atomic host; use a Fedora 45 container" >&2; exit 1; }
 . /etc/os-release
 [[ "$ID" == fedora && "$VERSION_ID" == 45 ]] || { echo "Fedora 45 build environment required"; exit 1; }
 profile="${1:-gcc}"
@@ -31,7 +32,9 @@ if [[ -d "$top" && -n "$(find "$top" -mindepth 1 -maxdepth 1 -print -quit)" ]]; 
     echo "Every build requires an empty output directory" >&2; exit 1
 fi
 # Resolve build dependencies and check the compression toolchain before fetching Linux.
-dnf -y --refresh distro-sync
+if [[ "${YOHAKU_SKIP_DISTRO_SYNC:-0}" != 1 ]]; then
+    dnf -y --refresh distro-sync
+fi
 python3 prepare.py "${prepare_args[@]}"
 # Freeze compiler inputs at preparation time, rather than rereading mutable
 # files supplied by the caller after dependency resolution.
@@ -44,11 +47,16 @@ case "$profile" in
         cp "$top/pgo-inputs.json" "$top/pgo-inputs.initial.json";;
 esac
 spec="$top/SPECS/kernel-yohaku.spec"
-dnf -y builddep "$spec"
-packages=(zstd libzstd libzstd-devel)
-if [[ -n "${CCACHE_DIR:-}" ]]; then packages+=(ccache); fi
-dnf -y install "${packages[@]}"
-dnf -y distro-sync zstd libzstd libzstd-devel
+if [[ "${YOHAKU_SKIP_BUILDDEP:-0}" != 1 ]]; then
+    dnf -y builddep "$spec"
+    packages=(zstd libzstd libzstd-devel)
+    if [[ -n "${CCACHE_DIR:-}" ]]; then packages+=(ccache); fi
+    dnf -y install "${packages[@]}"
+    dnf -y distro-sync zstd libzstd libzstd-devel
+else
+    packages=(zstd libzstd libzstd-devel)
+    if [[ -n "${CCACHE_DIR:-}" ]]; then packages+=(ccache); fi
+fi
 
 # DNF may update a library without its CLI. Verify the final installed versions
 # and both compression paths used by Kbuild and the RPM spec.
@@ -89,7 +97,8 @@ if [[ -f "$top/pgo-inputs.initial.json" ]]; then
 fi
 KBUILD_BUILD_TIMESTAMP="$(date -u -d "@$(<"$top/source-date-epoch")" '+%Y-%m-%d %H:%M:%S UTC')"
 export KBUILD_BUILD_TIMESTAMP
-args=(--define "_topdir $top" --define "_smp_mflags -j$(nproc)")
+jobs="${YOHAKU_JOBS:-$(nproc)}"
+args=(--define "_topdir $top" --define "_smp_mflags -j$jobs")
 testdir=""
 cleanup() {
     if [[ -n "$testdir" ]]; then rm -rf "$testdir"; fi
@@ -97,7 +106,7 @@ cleanup() {
 }
 trap cleanup EXIT
 if [[ -n "${CCACHE_DIR:-}" ]]; then
-    export CCACHE_MAXSIZE=3G CCACHE_COMPILERCHECK=content
+    export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-3G}" CCACHE_COMPILERCHECK=content
     mkdir -p "$CCACHE_DIR"
     ccache --zero-stats
     compiler=gcc
@@ -110,16 +119,31 @@ find "$top/RPMS" -type f -name '*.rpm' -print
 mapfile -d '' -t cores < <(find "$top/RPMS" -type f -name 'kernel-yohaku*-core-*.rpm' -print0)
 [[ ${#cores[@]} -eq 1 ]] || { echo "Expected exactly one kernel core RPM"; exit 1; }
 core="${cores[0]}"
+if [[ -f "$top/pgo-inputs.initial.json" ]]; then
+    # Verify private PGO profiles are excluded from SRPM/NOSRPM CPIO payloads via NoSource.
+    for srpm in "$top"/SRPMS/*.rpm; do
+        if rpm2cpio "$srpm" | cpio -t --quiet | grep -Eq '(^|/)yohaku\.(afdo|.*profile\.txt)$'; then
+            echo "Private PGO profile leaked into SRPM payload: $srpm" >&2
+            exit 1
+        fi
+    done
+fi
 testdir="$(mktemp -d)"
 ( cd "$testdir"; rpm2cpio "$core" | cpio -idm --quiet )
 config="$(find "$testdir" -type f -name config -print -quit)"
 [[ -n "$config" ]]
-for cfg in MZEN4 SCHED_BORE SCHED_CLASS_EXT MODULE_SIG_FORCE SECURITY_SELINUX LOCK_DOWN_KERNEL_FORCE_INTEGRITY; do
+for cfg in MZEN4 CACHY SCHED_BORE SCHED_CLASS_EXT SCHED_CACHE TCP_CONG_BBR3 DEFAULT_BBR3 CRYPTO_AES_NI_INTEL NTSYNC AMD_IOMMU_IOMMUFD DEFAULT_SECURITY_SELINUX MODULE_SIG_FORCE SECURITY_SELINUX LOCK_DOWN_KERNEL_FORCE_INTEGRITY; do
     grep -qx "CONFIG_$cfg=y" "$config"
 done
+for disabled_cfg in ZSWAP_DEFAULT_ON LOCALVERSION_AUTO SLAB_MERGE_DEFAULT; do
+    grep -qx "# CONFIG_$disabled_cfg is not set" "$config"
+done
+grep -qx 'CONFIG_ANON_MIN_RATIO=15' "$config"
 cp "$config" "$top/verified-kernel.config"
 if [[ "$profile" != gcc ]]; then
     grep -qx 'CONFIG_LTO_CLANG_THIN=y' "$config"
+else
+    grep -qx 'CONFIG_LTO_NONE=y' "$config"
 fi
 if [[ "$profile" == thinlto-* ]]; then
     grep -qx 'CONFIG_AUTOFDO_CLANG=y' "$config"
@@ -133,6 +157,6 @@ if [[ "$profile" == thinlto-* ]]; then
     zstd -q -T0 -3 --rm "$top/pgo-vmlinux"
     (cd "$top"; sha256sum pgo-vmlinux.zst pgo-inputs.json pgo-build-id.txt pgo-kernel-release.txt verified-kernel.config build-environment.txt > PGO-SHA256SUMS)
 fi
-find "$top/RPMS" "$top/SRPMS" -type f -name '*.rpm' -print0 | sort -z | xargs -0 sha256sum > "$top/SHA256SUMS"
+(cd "$top"; find RPMS SRPMS -type f -name '*.rpm' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
 echo "PASS: full build, RPM presence and required kernel config"
-echo "EXPERIMENTAL: no trusted EFI signature, NVIDIA Open build or real-machine boot test yet."
+echo "Unsigned build output ready for local owner-key EFI signing + NVIDIA Open & Legion module bundling."

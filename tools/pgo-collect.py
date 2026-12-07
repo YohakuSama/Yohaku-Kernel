@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Hardware LBR sampling and offline AutoFDO / Propeller profile conversion for Yohaku Kernel."""
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def sha256_file(path):
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def parse_build_id(text):
+    match = re.search(r"Build ID:\s*([0-9a-f]{20,64})", text)
+    require(match is not None, "Missing ELF Build ID")
+    return match.group(1)
+
+
+def parse_perf_kernel_build_ids(text):
+    ids = set()
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and re.fullmatch(r"[0-9a-f]{20,64}", parts[0]):
+            if "kallsyms" in parts[1] or "vmlinux" in parts[1]:
+                ids.add(parts[0])
+    return ids
+
+
+def verify_train_dir(train_dir):
+    sums_path = train_dir / "PGO-SHA256SUMS"
+    require(sums_path.is_file(), "Missing PGO-SHA256SUMS in training build directory")
+    entries = {}
+    for line in sums_path.read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line.strip())
+        require(match is not None, "Malformed PGO-SHA256SUMS line")
+        digest, rel = match.groups()
+        require("/" not in rel and rel not in entries, "Invalid filename in PGO-SHA256SUMS")
+        target = train_dir / rel
+        require(target.is_file() and sha256_file(target) == digest, f"Training artifact digest mismatch: {rel}")
+        entries[rel] = target
+    for needed in ("pgo-vmlinux.zst", "pgo-build-id.txt", "pgo-kernel-release.txt"):
+        require(needed in entries, f"Missing required training artifact: {needed}")
+    build_id = parse_build_id(entries["pgo-build-id.txt"].read_text())
+    kver = entries["pgo-kernel-release.txt"].read_text().strip()
+    return entries["pgo-vmlinux.zst"], build_id, kver
+
+
+def detect_lbr_capability(cpuinfo_text):
+    flags = set()
+    for line in cpuinfo_text.splitlines():
+        if line.startswith("flags"):
+            _, _, rest = line.partition(":")
+            flags.update(rest.split())
+    if "amd_lbr_v2" in flags:
+        return "amd_lbr_v2"
+    if "brs" in flags:
+        return "amd_brs"
+    if "arch_lbr" in flags or "Intel" in cpuinfo_text:
+        return "intel_lbr"
+    return None
+
+
+def select_perf_branch_args(capability, perf_bin="perf"):
+    if capability == "intel_lbr":
+        return ["-e", "BR_INST_RETIRED.NEAR_TAKEN:k"]
+    help_out = subprocess.run(
+        [perf_bin, "record", "-h"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    ).stdout
+    if "--pfm-events" in help_out:
+        return ["--pfm-events", "RETIRED_TAKEN_BRANCH_INSTRUCTIONS:k"]
+    # AMD Zen 4 PMU Event 0x0C4 UMask 0x00 = ex_ret_brn_tkn (Retired Taken Branch Instructions)
+    list_out = subprocess.run(
+        [perf_bin, "list", "branch"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    ).stdout
+    if "ex_ret_brn_tkn" in list_out:
+        return ["-e", "ex_ret_brn_tkn:k"]
+    return ["-e", "r00c4:k"]
+
+
+def cmd_check_host(_args):
+    cpuinfo = Path("/proc/cpuinfo").read_text()
+    cap = detect_lbr_capability(cpuinfo)
+    require(cap is not None, "CPU lacks supported hardware branch sampling (amd_lbr_v2 / Intel LBR)")
+    perf_bin = shutil.which("perf")
+    uname_r = subprocess.check_output(["uname", "-r"], text=True).strip()
+    event_args = select_perf_branch_args(cap, perf_bin) if perf_bin else ["-e", "ex_ret_brn_tkn:k"]
+    print(f"LBR capability: {cap}")
+    print(f"Running kernel: {uname_r}")
+    print(f"perf available: {bool(perf_bin)} ({perf_bin or 'not installed'})")
+    print(f"Recommended perf branch event: {' '.join(event_args)}")
+
+
+def cmd_record(args):
+    require(os.geteuid() == 0, "Hardware kernel LBR sampling requires root (sudo)")
+    _, expected_build_id, expected_kver = verify_train_dir(args.train_dir.resolve())
+    uname_r = subprocess.check_output(["uname", "-r"], text=True).strip()
+    require(
+        uname_r == expected_kver,
+        f"Booted kernel ({uname_r}) does not match training build ({expected_kver})",
+    )
+    cap = detect_lbr_capability(Path("/proc/cpuinfo").read_text())
+    require(cap is not None, "CPU lacks hardware LBR support")
+    perf_bin = shutil.which("perf")
+    require(perf_bin is not None, "Install perf before recording hardware profiles")
+    event_args = select_perf_branch_args(cap, perf_bin)
+    out = args.output.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    workload = list(args.workload)
+    if workload and workload[0] == "--":
+        workload = workload[1:]
+    require(bool(workload), "Specify a workload command after '--' (e.g. -- sleep 60)")
+    cmd = [
+        perf_bin,
+        "record",
+        *event_args,
+        "-a",
+        "-N",
+        "-b",
+        "-c",
+        str(args.period),
+        "-o",
+        str(out),
+        "--",
+        *workload,
+    ]
+    subprocess.run(cmd, check=True)
+    buildids = subprocess.check_output([perf_bin, "buildid-list", "-i", str(out)], text=True)
+    recorded_ids = parse_perf_kernel_build_ids(buildids)
+    require(
+        any( expected_build_id.startswith(rid) or rid.startswith(expected_build_id) for rid in recorded_ids ),
+        f"Recorded kernel Build ID {sorted(recorded_ids)} does not match training vmlinux {expected_build_id}",
+    )
+    print(f"PASS: verified LBR perf profile {out} against Build ID {expected_build_id}")
+
+
+def verify_perf_matches_vmlinux(perf_files, expected_build_id):
+    perf_bin = shutil.which("perf")
+    if not perf_bin:
+        return
+    for pf in perf_files:
+        buildids = subprocess.check_output([perf_bin, "buildid-list", "-i", str(pf)], text=True)
+        recorded_ids = parse_perf_kernel_build_ids(buildids)
+        require(
+            any(expected_build_id.startswith(rid) or rid.startswith(expected_build_id) for rid in recorded_ids),
+            f"Profile {pf} kernel Build ID {sorted(recorded_ids)} mismatches training vmlinux {expected_build_id}",
+        )
+
+
+def cmd_convert_afdo(args):
+    vmlinux_zst, expected_build_id, _ = verify_train_dir(args.train_dir.resolve())
+    perf_files = [p.resolve() for p in args.perf_data]
+    for pf in perf_files:
+        require(pf.is_file() and pf.stat().st_size > 0, f"Missing or empty perf.data: {pf}")
+    verify_perf_matches_vmlinux(perf_files, expected_build_id)
+    profgen = shutil.which("llvm-profgen")
+    create_prof = shutil.which("create_llvm_prof")
+    profdata = shutil.which("llvm-profdata")
+    require(profgen is not None or create_prof is not None, "Install llvm (llvm-profgen) or autofdo (create_llvm_prof)")
+    require(profdata is not None, "Install llvm (llvm-profdata) to validate AutoFDO output")
+    out = args.output.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="yohaku-afdo-conv-") as tmp:
+        work = Path(tmp)
+        vmlinux = work / "vmlinux"
+        subprocess.run(["zstd", "-qdc", str(vmlinux_zst), "-o", str(vmlinux)], check=True)
+        notes = subprocess.check_output(["readelf", "-n", str(vmlinux)], text=True)
+        require(parse_build_id(notes) == expected_build_id, "Decompressed vmlinux Build ID mismatch")
+        partials = []
+        for idx, pf in enumerate(perf_files):
+            part = work / f"part-{idx}.afdo"
+            if profgen is not None:
+                subprocess.run(
+                    [
+                        profgen,
+                        "--kernel",
+                        f"--binary={vmlinux}",
+                        f"--perfdata={pf}",
+                        "--format=extbinary",
+                        "-o",
+                        str(part),
+                    ],
+                    check=True,
+                )
+            else:
+                subprocess.run(
+                    [
+                        create_prof,
+                        f"--binary={vmlinux}",
+                        f"--profile={pf}",
+                        "--format=extbinary",
+                        f"--out={part}",
+                    ],
+                    check=True,
+                )
+            partials.append(part)
+        if len(partials) == 1:
+            shutil.copyfile(partials[0], out)
+        else:
+            subprocess.run(
+                [profdata, "merge", "--sample", "--extbinary", "-o", str(out), *map(str, partials)],
+                check=True,
+            )
+        summary = subprocess.check_output([profdata, "show", "--sample", str(out)], text=True)
+        require(bool(summary.strip()), "Generated AutoFDO profile is empty")
+    print(f"PASS: verified AutoFDO profile {out} (sha256={sha256_file(out)})")
+
+
+def cmd_convert_propeller(args):
+    vmlinux_zst, expected_build_id, _ = verify_train_dir(args.train_dir.resolve())
+    perf_files = [p.resolve() for p in args.perf_data]
+    for pf in perf_files:
+        require(pf.is_file() and pf.stat().st_size > 0, f"Missing or empty perf.data: {pf}")
+    verify_perf_matches_vmlinux(perf_files, expected_build_id)
+    gen_prop = shutil.which("generate_propeller_profiles") or shutil.which("create_llvm_prof")
+    require(gen_prop is not None, "Install llvm-propeller (generate_propeller_profiles) for Propeller conversion")
+    prefix = Path(os.path.abspath(args.output_prefix))
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    cc_out = Path(str(prefix) + "_cc_profile.txt")
+    ld_out = Path(str(prefix) + "_ld_profile.txt")
+    with tempfile.TemporaryDirectory(prefix="yohaku-prop-conv-") as tmp:
+        work = Path(tmp)
+        vmlinux = work / "vmlinux"
+        subprocess.run(["zstd", "-qdc", str(vmlinux_zst), "-o", str(vmlinux)], check=True)
+        notes = subprocess.check_output(["readelf", "-n", str(vmlinux)], text=True)
+        require(parse_build_id(notes) == expected_build_id, "Decompressed vmlinux Build ID mismatch")
+        if len(perf_files) == 1:
+            prof_arg = str(perf_files[0])
+        else:
+            list_file = work / "perf.list"
+            list_file.write_text("\n".join(str(p) for p in perf_files) + "\n")
+            prof_arg = "@" + str(list_file)
+        subprocess.run(
+            [
+                gen_prop,
+                f"--binary={vmlinux}",
+                f"--profile={prof_arg}",
+                "--format=propeller",
+                "--propeller_output_module_name",
+                f"--out={cc_out}",
+                f"--propeller_symorder={ld_out}",
+            ],
+            check=True,
+        )
+    require(cc_out.is_file() and cc_out.stat().st_size > 0, "Empty Propeller CC profile")
+    require(ld_out.is_file() and ld_out.stat().st_size > 0, "Empty Propeller LD profile")
+    print(f"PASS: verified Propeller profiles {cc_out} and {ld_out}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="subcommand", required=True)
+
+    p_check = sub.add_parser("check-host", help="Verify CPU LBR support and perf branch events")
+    p_check.set_defaults(func=cmd_check_host)
+
+    p_rec = sub.add_parser("record", help="Record hardware LBR samples on a booted training kernel")
+    p_rec.add_argument("--train-dir", required=True, type=Path, help="Build output dir of *-train profile")
+    p_rec.add_argument("--output", required=True, type=Path, help="Output perf.data path")
+    p_rec.add_argument("--period", type=int, default=500009, help="Prime sample period (default: 500009)")
+    p_rec.add_argument("workload", nargs=argparse.REMAINDER, help="Workload command after '--'")
+    p_rec.set_defaults(func=cmd_record)
+
+    p_afdo = sub.add_parser("convert-afdo", help="Convert LBR perf.data + pgo-vmlinux.zst into yohaku.afdo")
+    p_afdo.add_argument("--train-dir", required=True, type=Path)
+    p_afdo.add_argument("--perf-data", required=True, nargs="+", type=Path)
+    p_afdo.add_argument("--output", required=True, type=Path)
+    p_afdo.set_defaults(func=cmd_convert_afdo)
+
+    p_prop = sub.add_parser("convert-propeller", help="Convert LBR perf.data into Propeller CC/LD profiles")
+    p_prop.add_argument("--train-dir", required=True, type=Path)
+    p_prop.add_argument("--perf-data", required=True, nargs="+", type=Path)
+    p_prop.add_argument("--output-prefix", required=True, type=Path)
+    p_prop.set_defaults(func=cmd_convert_propeller)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,43 @@
+From c0713ed06f1e35022c80a47a329d52fa383649aa Mon Sep 17 00:00:00 2001
+From: Yohaku Kernel <noreply@yohaku.local>
+Date: Mon, 7 Dec 2026 11:05:42 +0800
+Subject: [PATCH] block: keep multi-queue devices on 'none' by default under
+ CONFIG_CACHY
+
+In CachyOS's elevator_set_default() modification, the !is_sq early return
+was placed inside the #else branch of CONFIG_CACHY && CONFIG_IOSCHED_BFQ.
+When both options were enabled without CONFIG_MQ_IOSCHED_DEFAULT_ADIOS,
+multi-queue NVMe devices (nr_hw_queues > 1) fell through with ctx.name
+still set to "mq-deadline", serializing all hardware queues on dd->lock.
+
+Check !is_sq unconditionally before selecting the single-queue default
+scheduler so multi-queue NVMe devices retain lockless "none" by default
+while single-queue devices still default to "bfq".
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+ block/elevator.c | 6 ++----
+ 1 file changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/block/elevator.c b/block/elevator.c
+index 55b03a4..d8870c8 100644
+--- a/block/elevator.c
++++ b/block/elevator.c
+@@ -758,12 +758,10 @@ void elevator_set_default(struct request_queue *q)
+ 	ctx.name = "adios";
+ #else // !CONFIG_MQ_IOSCHED_DEFAULT_ADIOS
+ 	bool is_sq = q->nr_hw_queues == 1 || blk_mq_is_shared_tags(q->tag_set->flags);
+-#if defined(CONFIG_CACHY) && defined(CONFIG_IOSCHED_BFQ)
+-	if (is_sq)
+-		ctx.name = "bfq";
+-#else
+ 	if (!is_sq)
+ 		return;
++#if defined(CONFIG_CACHY) && defined(CONFIG_IOSCHED_BFQ)
++	ctx.name = "bfq";
+ #endif /* CONFIG_CACHY && CONFIG_IOSCHED_BFQ */
+ #endif // CONFIG_MQ_IOSCHED_DEFAULT_ADIOS
+ 
+-- 
+2.56.1
+
