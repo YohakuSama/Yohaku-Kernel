@@ -117,6 +117,7 @@ jobs:
             out/build-environment.txt
             out/pgo-vmlinux.zst
             out/pgo-build-id.txt
+            out/pgo-kernel-release.txt
             out/pgo-inputs.json
             out/PGO-SHA256SUMS
           compression-level: 0

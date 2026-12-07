@@ -41,10 +41,13 @@ def replace_once(text, old, new):
     check(text.count(old) == 1, f"Spec anchor missing or ambiguous: {old}")
     return text.replace(old, new, 1)
 
-def make_spec(source, profile):
+def make_spec(source, profile, input_id=None):
     check(profile in PROFILES, "Unknown compiler profile")
     pgo = profile in PGO_PROFILES
     afdo_input = profile in AFDO_INPUT_PROFILES
+    check((input_id is not None) == afdo_input, "Profile identity is required only for profile-consuming builds")
+    if afdo_input:
+        check(isinstance(input_id, str) and re.fullmatch(r"[0-9a-f]{16}", input_id) is not None, "Invalid profile identity")
     propeller = profile in ("thinlto-propeller-train", "thinlto-propeller")
     spec = source.decode("utf-8")
     version = re.fullmatch(r"(\d+\.\d+)\.(\d+)", LOCK["kernel"]["version"])
@@ -64,6 +67,8 @@ def make_spec(source, profile):
     release_line = re.findall(r"^Release:[ \t]+%\{_cachyos_release\}\.cachyos\d+%\{\?_lto_args:\.lto\}%\{\?dist\}$", spec, re.M)
     check(len(release_line) == 1, "Upstream RPM release format changed")
     suffix = "." + profile.removeprefix("thinlto-") if pgo else ""
+    if afdo_input:
+        suffix += ".pgo" + input_id
     spec = replace_once(spec, release_line[0], "Release:        " + str(rpm_release) + ".yohaku%{?_lto_args:.lto}" + suffix + "%{?dist}")
     if pgo:
         spec = spec.replace("kernel-yohaku%{?_lto_args:-lto}", "kernel-yohaku-" + profile.removeprefix("thinlto-") + "%{?_lto_args:-lto}")
@@ -161,7 +166,13 @@ def stage_profiles(top, profile, afdo, prefix):
     if prefix is not None:
         copy(str(prefix) + "_cc_profile.txt", "yohaku_cc_profile.txt")
         copy(str(prefix) + "_ld_profile.txt", "yohaku_ld_profile.txt")
-    (top / "pgo-inputs.json").write_text(json.dumps({"profile": profile, "kernel_commit": KERNEL, "inputs_sha256": inputs}, indent=2) + "\n")
+    manifest = {"profile": profile, "kernel_commit": KERNEL,
+                "source_lock_sha256": hashlib.sha256((ROOT / "sources.lock.json").read_bytes()).hexdigest(),
+                "inputs_sha256": inputs}
+    identity = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+    manifest["input_id"] = identity
+    (top / "pgo-inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return identity if profile in AFDO_INPUT_PROFILES else None
 
 def main():
     p = argparse.ArgumentParser()
@@ -174,7 +185,7 @@ def main():
     top = args.topdir.resolve()
     for sub in ("SOURCES", "SPECS", "BUILD", "BUILDROOT", "RPMS", "SRPMS"):
         (top / sub).mkdir(parents=True, exist_ok=True)
-    stage_profiles(top, args.profile, args.afdo_profile, args.propeller_prefix)
+    input_id = stage_profiles(top, args.profile, args.afdo_profile, args.propeller_prefix)
     data = read_sources()
     before = data["sources/group_cpus.c.before"]
     after = data["sources/group_cpus.c.ogc"]
@@ -193,7 +204,7 @@ def main():
         check(path.read_bytes() == after, "Applied patch differs from pinned OGC file")
     for name in ("cachyos.config", "bore.patch", "dkms-clang.patch"):
         (top / "SOURCES" / name).write_bytes(data["sources/" + name])
-    spec = make_spec(data["sources/cachyos-kernel.spec"], args.profile)
+    spec = make_spec(data["sources/cachyos-kernel.spec"], args.profile, input_id)
     (top / "SPECS/kernel-yohaku.spec").write_text(spec)
     if args.fetch_source:
         fetch_archive(top / "SOURCES/linux-source.tar.gz", before)

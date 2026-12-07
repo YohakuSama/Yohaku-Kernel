@@ -24,12 +24,25 @@ esac
 if [[ "$profile" == thinlto-afdo || "$profile" == thinlto-propeller* ]]; then
     [[ -z "${CCACHE_DIR:-}" ]] || { echo "Unset CCACHE_DIR for profile-consuming builds" >&2; exit 1; }
 fi
-if [[ "$profile" == thinlto-* && ( -e "$top/RPMS" || -e "$top/pgo-vmlinux" || -e "$top/pgo-vmlinux.zst" ) ]]; then
-    echo "PGO builds require a fresh output directory" >&2; exit 1
+if [[ -e "$top" && ! -d "$top" ]]; then
+    echo "Output must be a directory" >&2; exit 1
+fi
+if [[ -d "$top" && -n "$(find "$top" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+    echo "Every build requires an empty output directory" >&2; exit 1
 fi
 # Resolve build dependencies and check the compression toolchain before fetching Linux.
 dnf -y --refresh distro-sync
 python3 prepare.py "${prepare_args[@]}"
+# Freeze compiler inputs at preparation time, rather than rereading mutable
+# files supplied by the caller after dependency resolution.
+case "$profile" in
+    thinlto-afdo|thinlto-propeller-train|thinlto-propeller)
+        prepare_args=(--topdir "$top" --profile "$profile" --afdo-profile "$top/SOURCES/yohaku.afdo")
+        if [[ "$profile" == thinlto-propeller ]]; then
+            prepare_args+=(--propeller-prefix "$top/SOURCES/yohaku")
+        fi
+        cp "$top/pgo-inputs.json" "$top/pgo-inputs.initial.json";;
+esac
 spec="$top/SPECS/kernel-yohaku.spec"
 dnf -y builddep "$spec"
 packages=(zstd libzstd libzstd-devel)
@@ -39,7 +52,17 @@ dnf -y distro-sync zstd libzstd libzstd-devel
 
 # DNF may update a library without its CLI. Verify the final installed versions
 # and both compression paths used by Kbuild and the RPM spec.
-rpm -q "${packages[@]}" gcc | tee "$top/build-environment.txt"
+rpm -q "${packages[@]}" gcc clang lld llvm rust | tee "$top/build-environment.txt"
+if [[ "$profile" != gcc ]]; then
+    clang --version | tee -a "$top/build-environment.txt"
+    ld.lld --version | tee -a "$top/build-environment.txt"
+    rustc --version | tee -a "$top/build-environment.txt"
+fi
+if [[ -f "$top/pgo-inputs.initial.json" ]]; then
+    # Reject unreadable or empty sample profiles before the long compile.
+    llvm-profdata show --sample "$top/SOURCES/yohaku.afdo" > "$top/afdo-profile-summary.txt"
+    test -s "$top/afdo-profile-summary.txt"
+fi
 versions="$(rpm -q --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' zstd libzstd libzstd-devel)"
 if [[ "$(printf '%s\n' "$versions" | sort -u | wc -l)" -ne 1 ]]; then
     echo "ZSTD package versions differ after distro-sync; aborting before compilation." >&2
@@ -59,6 +82,11 @@ done
 echo "PASS: matched ZSTD versions and compression/decompression preflight"
 
 python3 prepare.py "${prepare_args[@]}" --fetch-source
+if [[ -f "$top/pgo-inputs.initial.json" ]]; then
+    cmp "$top/pgo-inputs.initial.json" "$top/pgo-inputs.json" || {
+        echo "Profile inputs changed during preparation" >&2; exit 1;
+    }
+fi
 KBUILD_BUILD_TIMESTAMP="$(date -u -d "@$(<"$top/source-date-epoch")" '+%Y-%m-%d %H:%M:%S UTC')"
 export KBUILD_BUILD_TIMESTAMP
 args=(--define "_topdir $top" --define "_smp_mflags -j$(nproc)")
@@ -79,8 +107,9 @@ fi
 # Full compilation; neither NVIDIA proprietary nor Open modules are installed on the host.
 rpmbuild -ba "${args[@]}" "$spec"
 find "$top/RPMS" -type f -name '*.rpm' -print
-core="$(find "$top/RPMS" -type f -name 'kernel-yohaku*-core-*.rpm' -print -quit)"
-[[ -n "$core" ]] || { echo "Kernel core RPM absent"; exit 1; }
+mapfile -d '' -t cores < <(find "$top/RPMS" -type f -name 'kernel-yohaku*-core-*.rpm' -print0)
+[[ ${#cores[@]} -eq 1 ]] || { echo "Expected exactly one kernel core RPM"; exit 1; }
+core="${cores[0]}"
 testdir="$(mktemp -d)"
 ( cd "$testdir"; rpm2cpio "$core" | cpio -idm --quiet )
 config="$(find "$testdir" -type f -name config -print -quit)"
@@ -100,8 +129,9 @@ if [[ "$profile" == thinlto-* ]]; then
     fi
     test -s "$top/pgo-vmlinux"
     readelf -n "$top/pgo-vmlinux" | grep 'Build ID:' > "$top/pgo-build-id.txt"
+    rpm -qp --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' "$core" > "$top/pgo-kernel-release.txt"
     zstd -q -T0 -3 --rm "$top/pgo-vmlinux"
-    (cd "$top"; sha256sum pgo-vmlinux.zst pgo-inputs.json pgo-build-id.txt > PGO-SHA256SUMS)
+    (cd "$top"; sha256sum pgo-vmlinux.zst pgo-inputs.json pgo-build-id.txt pgo-kernel-release.txt verified-kernel.config build-environment.txt > PGO-SHA256SUMS)
 fi
 find "$top/RPMS" "$top/SRPMS" -type f -name '*.rpm' -print0 | sort -z | xargs -0 sha256sum > "$top/SHA256SUMS"
 echo "PASS: full build, RPM presence and required kernel config"
