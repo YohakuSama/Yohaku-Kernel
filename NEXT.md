@@ -6,7 +6,7 @@
 
 ## 1. 六种编译配置与版本隔离机制
 
-每套配置均拥有独立的 RPM 包名与 `uname -r` 后缀；消费采样数据的配置会将锁文件哈希与输入 Profile 的 SHA-256 摘要（16 位前缀 `.pgo<id>`）编码进 RPM `Release`，杜绝不同采样数据静默复用同一版本号：
+每套配置均拥有独立的 RPM 包名与 `uname -r` 后缀。训练与中间配置使用 `.pgo<id>` 绑定采样身份；最终个人内核使用简短的 `.yohaku.pgo`，完整输入 SHA-256、16 位标识和 ELF Build ID 保存在构建记录。不同最终构建必须提高数字 RPM release，避免复用同一发行号：
 
 | 配置名称（`profile`） | RPM 包前缀 | 生成内核版本示例（`uname -r`） | 用途 |
 | :--- | :--- | :--- | :--- |
@@ -15,7 +15,7 @@
 | `thinlto-afdo-train` | `kernel-yohaku-afdo-train-lto` | `7.3.8-2.yohaku.lto.afdo.train.fc45.x86_64` | AutoFDO 硬件采样训练内核（附带 `pgo-vmlinux.zst`） |
 | `thinlto-afdo` | `kernel-yohaku-afdo-lto` | `7.3.8-2.yohaku.lto.afdo.pgo<16hex>.fc45.x86_64` | 注入 `.afdo` 采样数据的 ThinLTO + AutoFDO 优化内核 |
 | `thinlto-propeller-train` | `kernel-yohaku-propeller-train-lto` | `7.3.8-2.yohaku.lto.prop.train.pgo<16hex>.fc45.x86_64` | 在 AutoFDO 基础上启用基本块节的 Propeller 采样训练内核 |
-| `thinlto-propeller` | `kernel-yohaku-propeller-lto` | `7.3.8-2.yohaku.lto.propeller.pgo<16hex>.fc45.x86_64` | 同时注入 AutoFDO + Propeller CC/LD 布局配置的最终内核 |
+| `thinlto-propeller` | `kernel-yohaku-propeller-lto` | `7.3.8-2.yohaku.pgo.fc45.x86_64` | 同时注入 AutoFDO + Propeller CC/LD 布局配置的最终内核 |
 
 隐私与可复现保障：
 - 消费 Profile 的配置在 RPM Spec 中声明 `NoSource: 90`（及 `91`、`92`），生成 `.nosrc.rpm`，并由 [build.sh](build.sh) 通过 `rpm2cpio | cpio -t` 强制校验私有采样文件绝不混入源码包载荷。
@@ -112,8 +112,10 @@ podman run --rm --network=none \
 
 ### 修正 Propeller 训练版本名
 
-Linux UTS_RELEASE 上限为 64 字节。旧 `7.3.8-2.yohaku.lto.propeller.train.pgo<16hex>.fc45.x86_64` 实际为 66 字节；改用 `.lto.prop.train.pgo<16hex>` 后为 61 字节。最终 `.lto.propeller.pgo<16hex>` 保持 60 字节。RPM 包族名、16 位 profile identity、内核源码锁与优化选项均保持不变。`--resume-build` 仅在原 spec 与新 spec 除该 Release 字段之外完全一致时，备份旧 spec 并迁移该字段；之后依照 Kbuild 依赖正常更新版本头并继续编译。全部六种配方均在生成和实际 RPM 展开阶段检查 64 字节限制，拒绝未来超长版本名。
+Linux UTS_RELEASE 上限为 64 字节。旧 `7.3.8-2.yohaku.lto.propeller.train.pgo<16hex>.fc45.x86_64` 实际为 66 字节；改用 `.lto.prop.train.pgo<16hex>` 后为 61 字节。旧最终 `.lto.propeller.pgo<16hex>` 为 60 字节；新最终版本使用 `.yohaku.pgo`，旧版继续兼容。RPM 包族名、16 位 profile identity、内核源码锁与优化选项均保持不变。`--resume-build` 仅在原 spec 与新 spec 除该 Release 字段之外完全一致时，备份旧 spec 并迁移该字段；之后依照 Kbuild 依赖正常更新版本头并继续编译。全部六种配方均在生成和实际 RPM 展开阶段检查 64 字节限制，拒绝未来超长版本名。
 
 ### 实时构建进度
 
 个人工作流每30秒显示构建阶段、已用时间、日志最近活动和已发现的目标数量。若本地仍保留同源码锁、相近内核配置的成功构建树，则按 Kbuild 对象覆盖率估算当前编译子阶段进度及剩余时间；此值不包含链接、RPM 打包或部署时间，旧对象也存在重新编译的情况。缺少参照时只显示实测计数，不伪造百分比。另一个终端执行 `python3 tools/build_progress.py --root "$PWD"` 即可查看现有构建日志，不会修改构建状态。Ctrl+C 只停止监控。
+
+最终版本缩短仅适用于未来新构建，不改写现有已签名内核、构建记录或验收报告，不自动重新编译。保留原 RPM 包族及全部优化配置。旧版本命名仍可识别、验收和回滚；短版本的验收另核对运行内核 ELF Build ID。

@@ -36,7 +36,10 @@ class ProfileTests(unittest.TestCase):
                     self.assertNotIn(".propeller.train.", kver)
                 self.assertNotIn(release, releases)
                 releases.add(release)
-                if input_id:
+                if profile == "thinlto-propeller":
+                    self.assertEqual(kver, f"{prepare.LOCK['kernel']['version']}-{prepare.LOCK.get('rpm_release', 1)}.yohaku.pgo.fc45.x86_64")
+                    self.assertNotIn(input_id, kver)
+                elif input_id:
                     self.assertIn(".pgo" + input_id, release)
                 for marker in (
                     "MODULE_SIG_FORCE",
@@ -127,6 +130,8 @@ class ProfileTests(unittest.TestCase):
                     self.assertNotIn(version, versions)
                     self.assertTrue(name.startswith("kernel-yohaku"))
                     self.assertTrue(version.endswith(".fc45"))
+                    if profile == "thinlto-propeller":
+                        self.assertTrue(version.endswith(".yohaku.pgo.fc45"))
                     self.assertLessEqual(len((version + ".x86_64").encode("ascii")), 64)
                     names.add(name)
                     versions.add(version)

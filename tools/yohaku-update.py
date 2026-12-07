@@ -32,7 +32,7 @@ KERNEL_BASES = (
 )
 KVER_RE = re.compile(
     r"^(\d+\.\d+\.\d+-\d+)\.yohaku"
-    r"(?:\.lto(?:\.afdo(?:\.train|\.pgo[0-9a-f]{16})|\.prop\.train\.pgo[0-9a-f]{16}|\.propeller\.pgo[0-9a-f]{16})?)?"
+    r"(?:\.pgo|\.lto(?:\.afdo(?:\.train|\.pgo[0-9a-f]{16})|\.prop\.train\.pgo[0-9a-f]{16}|\.propeller\.pgo[0-9a-f]{16})?)?"
     r"\.fc45\.x86_64$"
 )
 KEYS = {
@@ -57,7 +57,7 @@ def infer_base_from_kver(kver):
     require(len(kver) <= 64 and KVER_RE.fullmatch(kver) is not None, "Invalid Fedora 45 Yohaku kernel release: " + str(kver))
     if ".yohaku.lto.prop.train." in kver:
         return "kernel-yohaku-propeller-train-lto"
-    if ".yohaku.lto.propeller." in kver:
+    if ".yohaku.lto.propeller." in kver or kver.endswith(".yohaku.pgo.fc45.x86_64"):
         return "kernel-yohaku-propeller-lto"
     if ".yohaku.lto.afdo.train." in kver:
         return "kernel-yohaku-afdo-train-lto"
@@ -141,7 +141,11 @@ def verify_version_progression(base, kver, old_kver):
     require(kver != old_kver, "Same kernel release; use the tested deployment or bump its release")
     old_base = infer_base_from_kver(old_kver)
     if base == old_base:
-        require(rpm_vercmp(kver, old_kver) > 0, "Kernel downgrade refused")
+        if kver.endswith(".yohaku.pgo.fc45.x86_64") or old_kver.endswith(".yohaku.pgo.fc45.x86_64"):
+            require(rpm_vercmp(new_match.group(1), old_match.group(1)) > 0,
+                    "Short final PGO release requires a new numeric RPM revision")
+        else:
+            require(rpm_vercmp(kver, old_kver) > 0, "Kernel downgrade refused")
     else:
         # Allow switching compiler/PGO profiles (e.g. afdo-train -> afdo or gcc <-> thinlto)
         # at the same or newer numeric upstream-release while still blocking older releases.

@@ -83,6 +83,7 @@ class BundleTests(unittest.TestCase):
             "7.3.8-2.yohaku.lto.afdo.pgo0123456789abcdef.fc45.x86_64": "kernel-yohaku-afdo-lto",
             "7.3.8-2.yohaku.lto.prop.train.pgo0123456789abcdef.fc45.x86_64": "kernel-yohaku-propeller-train-lto",
             "7.3.8-2.yohaku.lto.propeller.pgo0123456789abcdef.fc45.x86_64": "kernel-yohaku-propeller-lto",
+            "7.3.8-2.yohaku.pgo.fc45.x86_64": "kernel-yohaku-propeller-lto",
         }
         for kver, expected_base in cases.items():
             self.assertEqual(update.infer_base_from_kver(kver), expected_base)
@@ -115,6 +116,17 @@ class BundleTests(unittest.TestCase):
                 "7.3.7-1.yohaku.lto.fc45.x86_64",
                 "7.3.8-2.yohaku.fc45.x86_64",
             )
+
+    def test_short_final_release_requires_revision_bump(self):
+        base = "kernel-yohaku-propeller-lto"
+        legacy = "7.3.8-2.yohaku.lto.propeller.pgo0123456789abcdef.fc45.x86_64"
+        short = "7.3.8-2.yohaku.pgo.fc45.x86_64"
+        with patch.object(update, "rpm_vercmp", return_value=0):
+            with self.assertRaisesRegex(RuntimeError, "new numeric RPM revision"):
+                update.verify_version_progression(base, short, legacy)
+        with patch.object(update, "rpm_vercmp", return_value=1) as compare:
+            update.verify_version_progression(base, "7.3.8-3.yohaku.pgo.fc45.x86_64", legacy)
+            compare.assert_called_once_with("7.3.8-3", "7.3.8-2")
 
     def test_mokutil_nonzero_enrolled(self):
         ok_proc = MagicMock(returncode=1, stdout="/etc/pki/akmods/certs/public_key.der is already enrolled\n")

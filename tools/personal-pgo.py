@@ -84,11 +84,20 @@ def verify_build(root, profile, inputs):
     patterns = {
         PROFILES[0]: r"\.yohaku\.lto\.afdo\.train\.fc45\.x86_64$",
         PROFILES[1]: r"\.yohaku\.lto\.prop\.train\.pgo[0-9a-f]{16}\.fc45\.x86_64$",
-        PROFILES[2]: r"\.yohaku\.lto\.propeller\.pgo[0-9a-f]{16}\.fc45\.x86_64$",
+        PROFILES[2]: r"\.yohaku\.(?:pgo|lto\.propeller\.pgo[0-9a-f]{16})\.fc45\.x86_64$",
     }
     require(re.search(patterns[profile], release), "Unexpected training/final release")
     if inputs:
-        require(".pgo" + metadata["input_id"] + "." in release, "PGO input ID differs from RPM release")
+        identity = metadata["input_id"]
+        payload = {key: value for key, value in metadata.items() if key != "input_id"}
+        expected_id = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+        require(identity == expected_id, "PGO input identity mismatch")
+        if profile == PROFILES[2] and release.endswith(".yohaku.pgo.fc45.x86_64"):
+            lock = read_json(LOCK)
+            expected_release = f"{lock['kernel']['version']}-{lock.get('rpm_release', 1)}.yohaku.pgo.fc45.x86_64"
+            require(release == expected_release, "Short final release differs from source lock")
+        else:
+            require(".pgo" + identity + "." in release, "PGO input ID differs from RPM release")
     return release
 
 
@@ -327,7 +336,7 @@ def convert(state, train, raw, outputs, converter, *arguments):
 
 
 def step_for(kver):
-    if re.search(r"\.yohaku\.lto\.propeller\.pgo[0-9a-f]{16}\.fc45\.x86_64$", kver):
+    if re.fullmatch(r"\d+\.\d+\.\d+-\d+\.yohaku\.(?:pgo|lto\.propeller\.pgo[0-9a-f]{16})\.fc45\.x86_64", kver):
         return "accept"
     if ".lto.prop.train." in kver:
         return "propeller"

@@ -18,6 +18,7 @@ class PersonalWorkflowTests(unittest.TestCase):
         self.assertEqual(personal.step_for("7.3.8-2.yohaku.lto.afdo.train.fc45.x86_64"), "afdo")
         self.assertEqual(personal.step_for("7.3.8-2.yohaku.lto.prop.train.pgo0123456789abcdef.fc45.x86_64"), "propeller")
         self.assertEqual(personal.step_for("7.3.8-2.yohaku.lto.propeller.pgo0123456789abcdef.fc45.x86_64"), "accept")
+        self.assertEqual(personal.step_for("7.3.8-2.yohaku.pgo.fc45.x86_64"), "accept")
         with self.assertRaises(RuntimeError):
             personal.step_for("7.3.8-300.fc45.x86_64")
 

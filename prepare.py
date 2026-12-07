@@ -122,10 +122,18 @@ def make_spec(source, profile, input_id=None):
         suffix = ".prop.train"
     if afdo_input:
         suffix += ".pgo" + input_id
-    release = str(rpm_release) + ".yohaku" + (".lto" if profile != "gcc" else "") + suffix
+    # Final releases use a short human-readable name. The input identity
+    # remains in pgo-inputs.json, PGO-SHA256SUMS and the ELF build ID.
+    # Different final builds require a new numeric RPM release.
+    if profile == "thinlto-propeller":
+        release = str(rpm_release) + ".yohaku.pgo"
+        spec_release = release
+    else:
+        release = str(rpm_release) + ".yohaku" + (".lto" if profile != "gcc" else "") + suffix
+        spec_release = str(rpm_release) + ".yohaku%{?_lto_args:.lto}" + suffix
     kver = LOCK["kernel"]["version"] + "-" + release + ".fc45.x86_64"
     check(len(kver.encode("ascii")) <= 64, f"Kernel release exceeds UTS_RELEASE limit: {kver}")
-    spec = replace_once(spec, release_line[0], "Release:        " + str(rpm_release) + ".yohaku%{?_lto_args:.lto}" + suffix + "%{?dist}")
+    spec = replace_once(spec, release_line[0], "Release:        " + spec_release + "%{?dist}")
     if pgo:
         spec = spec.replace("kernel-yohaku%{?_lto_args:-lto}", "kernel-yohaku-" + profile.removeprefix("thinlto-") + "%{?_lto_args:-lto}")
     spec = replace_once(spec, "Source0:        https://github.com/CachyOS/linux/archive/refs/tags/%{_tag}.tar.gz", "Source0:        linux-source.tar.gz")

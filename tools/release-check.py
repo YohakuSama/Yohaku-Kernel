@@ -53,6 +53,12 @@ def kernel_config(kver, candidate):
         "CONFIG_CLEAN_MIN_RATIO=15", "# CONFIG_SLAB_MERGE_DEFAULT is not set",
     ]
     verify(config == source and set(required) <= set(config), "Installed kernel config differs or lacks required options")
+    if kver.endswith(".yohaku.pgo.fc45.x86_64"):
+        # The short release omits the sample hash; verify the running ELF.
+        match = re.fullmatch(r"\s*Build ID:\s*([0-9a-f]{20,64})\s*", read(candidate / "pgo-build-id.txt"))
+        verify(match is not None, "Missing candidate ELF Build ID")
+        verify(command("sudo", "perf", "buildid-list", "--kernel") == match[1],
+               "Running final ELF Build ID differs from candidate")
     return str(installed)
 
 
@@ -238,7 +244,7 @@ def main():
         ap.error("Run as desktop user; only individual verification commands use sudo")
     if not args.suspend:
         ap.error("Full acceptance requires explicit --suspend")
-    if platform.release() != args.expected or not re.search(r"\.lto\.propeller\.pgo[0-9a-f]{16}\.", args.expected):
+    if platform.release() != args.expected or not re.fullmatch(r"\d+\.\d+\.\d+-\d+\.yohaku\.(?:pgo|lto\.propeller\.pgo[0-9a-f]{16})\.fc45\.x86_64", args.expected):
         ap.error("Boot the exact final AutoFDO + Propeller kernel before acceptance")
     command("sudo", "-v")
     report = {"kernel": platform.release(), "scope": "personal functional acceptance; no game or comparative performance claim",
