@@ -1,6 +1,6 @@
 # 普通 Fedora 首次安装适配（实验阶段）
 
-当前 Yohaku Kernel 0.2.0 / Linux 7.3.8 面向 Fedora Kinoite 45。现有 `yohaku-update` 仅支持已安装 Yohaku 的 Atomic 主机，不得在普通 Fedora 上运行。此分支提供只读预检与 GCC 内核独立 EFI 签名，不提供安装入口，不宣称支持普通 Fedora。
+当前 Yohaku Kernel 0.2.0 / Linux 7.3.8 面向 Fedora Kinoite 45。现有 `yohaku-update` 仅支持已安装 Yohaku 的 Atomic 主机，不得在普通 Fedora 上运行。此分支提供只读预检、GCC 内核独立 EFI 签名与已安装目标内核的引导镜像检查/修复，不提供完整安装入口，不宣称支持普通 Fedora。
 
 ## 强制显卡驱动策略
 
@@ -38,3 +38,29 @@ sudo python3 tools/fedora-sign.py --candidate dist/gcc
 ```
 
 保留原始构建目录。脚本检查源码锁、五个 RPM 的身份及摘要、内核安全配置和 Nouveau/AMDGPU 模块路径。独立无网络签名容器只接收 EFI 镜像和本机 EFI 密钥，打包容器不接触私钥。验证重打包 core 的 EFI 签名、依赖、脚本、文件元数据及其他 RPM 字节一致性。成功后打印 root 专用签名包目录；不安装、不修改启动项、不处理 NVIDIA 或 Legion 外置模块。独立签名与基础启动已有实机记录，但完整 NVIDIA Open 签名部署尚未完成，不得视为项目验收。
+
+## 阶段 3：2026-12-09 普通 Fedora 实机故障记录与 Release 3 候选
+
+设备：Lenovo Legion Pro 5 2023，7945HX，RTX 4060，AMD ACP 1022:15e2 rev 62 与 HDA 1022:15e3，MT7922。Fedora 原版 7.3.8-300 与 Yohaku GCC 7.3.8-2 均在 Secure Boot、SELinux Enforcing、NVIDIA 官方 Open 620.85.02 环境下启动。早期 Nouveau 启动不计验收。
+
+- TSC：原版与未带 directsync 的 Yohaku 均因跨 CPU TSC warp 回退 HPET；Release 2 加入 tsc=directsync 后自动选择 TSC，Deep S3 后仍保留。不得添加 tsc=reliable、强制 clocksource 或关闭 watchdog。新候选仅在已测试 Lenovo 7945HX 配置上按目标启动项显式启用 directsync。
+- AMD HDA：原版 Deep S3 两次均无 CORB 超时；Yohaku 默认 PCI 电源策略四次复现，包括 HPET、1 秒省电延迟测试。保持单个 HDA 设备 active 或临时全局 pm_async=0 各一次未复现；所有临时参数均恢复。Release 3 引入 Diogo Sousa 的上游审查中候选补丁，只对 ACP rev 0x62 及对应 HDA 串行化系统睡眠/恢复。不得永久关闭全局异步或运行时省电。需验证两个设备的 quirk 日志、默认 pm_async=1、power/control=auto、TSC、Deep S3 连续至少五轮、实际扬声器播放及麦克风录音，另测 s2idle。旧候选 s2idle 曾丢失 PipeWire 输入/输出，重启用户音频服务后恢复。
+- MT7922：原版与 Yohaku 均复现 00020007 HIF_CTRL 超时及 -110，固件重新加载后 Wi-Fi 可重连。禁用单设备 D3cold、全局同步未消除超时。上游相同固件报告：https://lore.kernel.org/linux-mediatek/CAOjjH0397TDVqnOgwXdFg5LjvSQ3t_19Q-GjY4d9%2B-dXx-1JdA%40mail.gmail.com/ 。上游候选仅排队 reset 并返回成功；当前锁定源码已经在失败时调用 mt792x_reset，故不引入掩盖错误的修改。根因未解决，需验证固件握手、实际网络通信及蓝牙，不能标记通过。
+- AMD DMCUB 启动诊断、历史 ACPI BIOS AE_NOT_FOUND、nvidia-settings 用户级自启动失败：继续采集完整日志；尚无确定修复。TDX unsupported 在 AMD 平台不构成需要修复的功能缺失。当前未复现历史 NVIDIA Flip 超时或 crun 警告，仍需真实负载和蓝牙测试。
+- 普通 Fedora 安装：曾因 zstd/动态库不匹配导致 dracut 失败，后经针对性 distro-sync 修复；原版 7.3.8 缺 kernel-modules 与 kernel-modules-extra 导致无线和声音丢失。补全模块后 DNF %posttrans 又覆盖已验证 initramfs。预检增加 zstd 实际压缩/解压检测及原版完整 RPM 集检查，修正 mokutil 已注册返回 1 的处理。
+- RPM Fusion 此次提供双模式 akmod-nvidia 而非独立 akmod-nvidia-open。经审核的本机配置 /etc/rpm/macros.yohaku-nvidia-open 内容为 %_with_kmod_nvidia_open 1；必须检查实际构建许可证 Dual MIT/GPL、模块与用户态版本一致、五个 NVIDIA 模块逐个验证 akmods MOK 证书。宏值不等于构建结果。不得将已签名 EFI 单独包视为可部署包。
+
+### 已安装目标内核的引导检查与恢复
+
+适用于本机 Fedora 45 x86_64 LUKS/Btrfs GCC/原版内核；需已安装目标内核完整 RPM、已签名 NVIDIA Open 模块及引导项。Yohaku 检查需要 sbverify（sbsigntools）、本地 EFI 与 akmods MOK 证书。默认只读检查；不安装、不重启、不切换默认引导。任何检查失败停止试启动。以下对新 Release 3 的示例须等到完整签名部署后执行：
+
+```bash
+sudo python3 tools/fedora-boot.py --kernel 7.3.8-3.yohaku.fc45.x86_64 --directsync
+sudo python3 tools/fedora-boot.py --kernel 7.3.8-3.yohaku.fc45.x86_64 --directsync --repair
+```
+
+--repair 显式重建一个目标 initramfs，验证四个 NVIDIA 模块路径、排除 Nouveau 并检查 crypt/btrfs，随后添加必要的目标启动参数并保留已有黑名单其他项。运行前保留可启动旧版；不写全局 dracut 配置。DNF/akmods 再次改动 initramfs 后必须重新检查，必要时重新生成。若缺 BLS 引导项、RPM 或签名模块，本工具拒绝操作，需先完成对应阶段。脚本通过不代表已经启动或完成整机验收。正式自动安装事务、持久化按内核 dracut 钩子及实机验收尚待验证。
+
+### Release 3 验收
+
+保持原版默认引导与 Release 2 回退。采用独立空构建目录，先进行 prepare.py、单元测试、完整零 fuzz 源码检查及 GCC RPM 构建，再按已审核流程独立签名；确认 DNF 不移除任何内核、宿主 zstd 通过、目标 Open 模块准确签名并核验引导。通过冷启动、休眠唤醒、真实音频/蓝牙/无线/显卡负载及日志验收前，不发布正式 Release。Release 2 的实机结果不继承为 Release 3 的通过记录。

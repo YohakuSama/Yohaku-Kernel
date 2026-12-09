@@ -59,8 +59,35 @@ def read_text(path):
 def mok_status(path):
     if not os.access(path, os.R_OK):
         return "certificate absent or unreadable"
-    output = probe("mokutil", "--test-key", path)
-    return "enrolled" if output and "already enrolled" in output.lower() else "not verified"
+    try:
+        p = subprocess.run(["mokutil", "--test-key", path], text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           env={**os.environ, "LC_ALL": "C"},
+                           timeout=20, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return "not verified"
+    return ("enrolled" if p.returncode in (0, 1)
+            and "is already enrolled" in p.stdout.lower() else "not verified")
+
+
+def zstd_roundtrip():
+    data = b"Yohaku host compression preflight\n" * 16
+    try:
+        packed = subprocess.run(["zstd", "-q", "-c"], input=data,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=20, check=True).stdout
+        unpacked = subprocess.run(["zstd", "-q", "-d", "-c"], input=packed,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  timeout=20, check=True).stdout
+        return unpacked == data
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def stock_package_status(version):
+    return {name: probe("rpm", "-q", name + "-" + version) is not None
+            for name in ("kernel", "kernel-core", "kernel-modules-core",
+                         "kernel-modules", "kernel-modules-extra")}
 
 
 def main():
@@ -74,6 +101,9 @@ def main():
     versions = stock_versions(probe("rpm", "-q", "--qf",
                                    "%{VERSION}-%{RELEASE}.%{ARCH}\n", "kernel-core"))
     candidates = rollback_candidates(versions, probe("grubby", "--info=ALL"))
+    for candidate in candidates:
+        candidate["packages"] = stock_package_status(candidate["version"])
+    compression_ok = zstd_roundtrip()
     default_kernel = probe("grubby", "--default-kernel")
     boot_free = free_mib("/boot")
     secure_boot = probe("mokutil", "--sb-state")
@@ -103,9 +133,12 @@ def main():
         blockers.append("SELinux Enforcing not verified")
     if boot_free is None or boot_free < MIN_BOOT_MIB:
         blockers.append("Less than 512 MiB free in /boot, or space unknown")
+    if not compression_ok:
+        blockers.append("Host zstd compression/decompression failed")
     if not any(x["version"] == running and x["image_present"] and
-               x["initramfs_present"] and x["grubby_entry"] for x in candidates):
-        blockers.append("Running stock kernel image, initramfs and boot entry not all verified")
+               x["initramfs_present"] and x["grubby_entry"] and
+               all(x["packages"].values()) for x in candidates):
+        blockers.append("Running stock kernel packages, image, initramfs and boot entry not all verified")
     if default_kernel != "/boot/vmlinuz-" + running:
         blockers.append("Running stock kernel not verified as the default boot entry")
     if any(state != "enrolled" for state in certs.values()):
@@ -123,6 +156,7 @@ def main():
         "stock_kernel_candidates": candidates,
         "stock_default_matches_running": default_kernel == "/boot/vmlinuz-" + running,
         "boot_free_mib": boot_free,
+        "zstd_roundtrip": compression_ok,
         "efi_free_mib": free_mib("/boot/efi") if os.path.ismount("/boot/efi") else None,
         "uefi": uefi,
         "secure_boot": secure_boot,
