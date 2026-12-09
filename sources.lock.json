@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "release": "0.2.0",
-  "rpm_release": 2,
+  "rpm_release": 3,
   "kernel": {
     "version": "7.3.8",
     "repository": "https://github.com/CachyOS/linux.git",
@@ -88,6 +88,12 @@
       "author": "Masahito S <firelzrd@gmail.com>",
       "license": "GPL-2.0-only",
       "blob": "049700eaa3dab0c4fbd467847288f0e6d44403d0"
+    },
+    "sources/amd-acp-hda-async.patch": {
+      "origin": "https://lore.kernel.org/r/20261016135042.44914-1-diogogsousa@gmail.com",
+      "author": "Diogo Sousa <diogogsousa@gmail.com>",
+      "license": "GPL-2.0-only",
+      "blob": "fa6f6cded1b9fe84a48747b954b9604e26443f75"
     }
   },
   "shared_identical_files": [

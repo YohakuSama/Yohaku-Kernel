@@ -2,7 +2,7 @@
 
 面向 **Lenovo Legion Pro 5 2023（AMD Ryzen 9 7945HX + NVIDIA GeForce RTX 4060）** 与 **Fedora Kinoite 45（Atomic / `rpm-ostree`）** 打造的定制 Linux 内核体系，兼顾游戏帧时间稳定性、桌面低延迟响应、编译吞吐、能耗控制、安全强制与原子可回滚性。
 
-当前发布候选（个人 PGO 已部署，完整验收未通过）：**`0.2.0`（Linux `7.3.8`，`Release: 2.yohaku.fc45`）**，上游基础为 `CachyOS/linux` 标签 `cachyos-7.3.8-1`（精确锁定提交 `6cbeb8c5e34e49a3b4c59e9c9e80cc45d7e0d5a7`）。本仓库在构建阶段不会修改任何宿主机配置或部署树。
+当前实验候选（普通 Fedora 音频恢复回移植，尚未编译及实机验收）：**`0.2.0`（Linux `7.3.8`，`Release: 3.yohaku.fc45`）**，上游基础为 `CachyOS/linux` 标签 `cachyos-7.3.8-1`（精确锁定提交 `6cbeb8c5e34e49a3b4c59e9c9e80cc45d7e0d5a7`）。本仓库在构建阶段不会修改任何宿主机配置或部署树。
 
 ---
 
@@ -27,6 +27,10 @@
   - 离线容器更新器原生支持 **NVIDIA Open（`akmod-nvidia-open`）** 与 **LenovoLegionLinux（`legion_laptop`）** 双外置模块同步编译、独立离线 MOK 签名、PKCS#7 逐模块验签，并内置 `softdep lenovo_wmi_gamezone pre: legion_laptop` 消除 WMI GameZone 抢占竞态。
 
 ---
+
+## 普通 Fedora 实机修复候选
+
+新增 AMD ACP rev 0x62 / HDA 同步睡眠恢复候选补丁，锁定原作者与来源。旧 Release 2 的实机结果不适用于 Release 3。部署检查、故障复现及验收门禁见 [FEDORA.md](FEDORA.md)。
 
 ## 快速审计与本地编译
 
@@ -71,4 +75,4 @@ podman run --rm -v "$PWD:/work:Z" -w /work registry.fedoraproject.org/fedora:45 
 
 ## 个人最终优化与实机验收
 
-个人最终候选已使用真实 LBR 样本完成 Zen 4 + ThinLTO + AutoFDO + Propeller 构建并启动。14 项实机检查中 13 项通过，内核日志检查未通过；历史记录显示 NVIDIA 翻转超时早于 PGO 构建。GCC 保留为回退。私有样本不上传公共 CI。详见 [EVIDENCE.md](EVIDENCE.md) 第 7 节及 [NEXT.md](NEXT.md) 独立补测入口。完整验收未通过前不发布正式版，不宣称相对 GCC 的性能提升。
+历史 Release 2 个人最终候选已使用真实 LBR 样本完成 Zen 4 + ThinLTO + AutoFDO + Propeller 构建并启动。14 项实机检查中 13 项通过，内核日志检查未通过；历史记录显示 NVIDIA 翻转超时早于 PGO 构建。GCC 保留为回退。私有样本不上传公共 CI。详见 [EVIDENCE.md](EVIDENCE.md) 第 7 节及 [NEXT.md](NEXT.md) 独立补测入口。完整验收未通过前不发布正式版，不宣称相对 GCC 的性能提升。
