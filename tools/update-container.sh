@@ -4,7 +4,15 @@
 set -euo pipefail
 export LC_ALL=C
 shopt -s nullglob
-: "${KVER:?}" "${DRIVER_EVR:?}" "${KMOD_EVR:?}"
+: "${KVER:?}"
+KERNEL_ONLY="${KERNEL_ONLY:-0}"
+[[ "$KERNEL_ONLY" == 0 || "$KERNEL_ONLY" == 1 ]]
+if [[ "$KERNEL_ONLY" == 0 ]]; then
+    : "${DRIVER_EVR:?}" "${KMOD_EVR:?}"
+else
+    KMOD_EVR=""
+    [[ "${LEGION_ENABLED:-0}" == 0 && "${KERNEL_BASE:-kernel-yohaku}" == kernel-yohaku ]]
+fi
 KERNEL_BASE="${KERNEL_BASE:-kernel-yohaku}"
 LEGION_ENABLED="${LEGION_ENABLED:-0}"
 [[ ! -e /run/ostree-booted ]]
@@ -12,11 +20,13 @@ phase="${1:?Specify prepare or package}"
 [[ "$phase" == prepare || "$phase" == package ]]
 [[ -d /input && -d /prepared && ! -e /keys ]]
 nvidia_names=(nvidia nvidia-drm nvidia-modeset nvidia-uvm nvidia-peermem)
-version="${DRIVER_EVR#*:}"
-version="${version%%-*}"
-[[ "$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' akmod-nvidia-open)" == "$KMOD_EVR" ]]
-[[ "$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' xorg-x11-drv-nvidia)" == "$DRIVER_EVR" ]]
-[[ -x "/usr/src/kernels/$KVER/scripts/sign-file" ]]
+if [[ "$KERNEL_ONLY" == 0 ]]; then
+    version="${DRIVER_EVR#*:}"
+    version="${version%%-*}"
+    [[ "$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' akmod-nvidia-open)" == "$KMOD_EVR" ]]
+    [[ "$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' xorg-x11-drv-nvidia)" == "$DRIVER_EVR" ]]
+    [[ -x "/usr/src/kernels/$KVER/scripts/sign-file" ]]
+fi
 
 extract() {
     mkdir -p "$2"
@@ -153,12 +163,23 @@ else
     grep -qx 'CONFIG_LTO_CLANG_THIN=y' "${configs[0]}"
     is_clang=1
 fi
+if [[ "$KERNEL_ONLY" == 1 ]]; then
+    grep -qx 'CONFIG_DRM_NOUVEAU=m' "${configs[0]}"
+    grep -qx 'CONFIG_DRM_AMDGPU=m' "${configs[0]}"
+    rpm -qpl "/input/${KERNEL_BASE}-modules-$KVER.rpm" > /tmp/modules-files
+    grep -Eq '/nouveau\.ko(\.(xz|gz|zst))?$' /tmp/modules-files
+    grep -Eq '/amdgpu\.ko(\.(xz|gz|zst))?$' /tmp/modules-files
+fi
 if [[ "$phase" == prepare ]]; then
     [[ ! -e /signed && ! -e /certs && ! -e /output ]]
     mkdir /prepared/unsigned
     mapfile -t images < <(find /tmp/config-verify -type f -name vmlinuz)
     [[ "${#images[@]}" -eq 1 ]]
     cp "${images[0]}" /prepared/unsigned/vmlinuz
+    if [[ "$KERNEL_ONLY" == 1 ]]; then
+        echo "PASS: kernel-only EFI extraction, Nouveau and AMDGPU package paths"
+        exit 0
+    fi
 srpm="$(readlink -f /usr/src/akmods/nvidia-open-kmod.latest)"
 [[ -f "$srpm" ]]
 [[ "$(rpm -qp --qf '%{NAME}' "$srpm")" == nvidia-open-kmod ]]
@@ -224,6 +245,12 @@ repack "$core" efi /output
 for part in "" -modules -devel -devel-matched; do
     cp "/input/${KERNEL_BASE}${part}-$KVER.rpm" /output/
 done
+if [[ "$KERNEL_ONLY" == 1 ]]; then
+    for p in /output/*.rpm; do rpm -K --nosignature "$p"; done
+    (cd /output; sha256sum *.rpm > SHA256SUMS; sha256sum -c SHA256SUMS)
+    echo "PASS: verified kernel-only EFI bundle (no external modules)"
+    exit 0
+fi
 original=/prepared/nvidia.rpm
 rpm -K --nosignature "$original"
 add_provide=0
