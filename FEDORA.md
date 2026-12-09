@@ -1,6 +1,6 @@
 # 普通 Fedora 首次安装适配（实验阶段）
 
-当前 Yohaku Kernel 0.2.0 / Linux 7.3.8 面向 Fedora Kinoite 45。现有 `yohaku-update` 仅支持已安装 Yohaku 的 Atomic 主机，不得在普通 Fedora 上运行。此分支只添加只读预检，不提供安装入口，不宣称支持普通 Fedora。
+当前 Yohaku Kernel 0.2.0 / Linux 7.3.8 面向 Fedora Kinoite 45。现有 `yohaku-update` 仅支持已安装 Yohaku 的 Atomic 主机，不得在普通 Fedora 上运行。此分支提供只读预检与 GCC 内核独立 EFI 签名，不提供安装入口，不宣称支持普通 Fedora。
 
 ## 阶段 1：原版系统基线
 
@@ -21,4 +21,14 @@ python3 -m unittest discover -s tools -p 'test_fedora_preflight.py' -v
 4. 在目标设备验证候选内核启动、initramfs、根卷解密（如适用）、签名外置模块和显卡功能。先保留原版默认启动项，以手动选择的方式试启动；验证原版内核仍可启动，再考虑切换默认。
 5. 基于原版与候选内核分别记录 NVIDIA、蓝牙及 crun 状态，不沿用 Kinoite 的历史问题作为普通 Fedora 的结论。
 
-回退流程、签名包及实际 DNF 事务尚未实现或测试。不要使用旧 Atomic 安装命令，也不要直接安装未验签的 CI RPM。
+回退流程和实际 DNF 事务尚未实现或测试。不要使用旧 Atomic 安装命令，也不要直接安装未验签的 CI RPM。
+
+## 阶段 2：不依赖 NVIDIA 的独立 EFI 签名
+
+仅供 Fedora 45 x86_64 GCC 候选、当前使用 Nouveau 的实机验证。已注册本地 EFI MOK 后，在审查过的仓库根目录运行：
+
+```bash
+sudo python3 tools/fedora-sign.py --candidate dist/gcc
+```
+
+保留原始构建目录。脚本检查源码锁、五个 RPM 的身份及摘要、内核安全配置和 Nouveau/AMDGPU 模块路径。独立无网络签名容器只接收 EFI 镜像和本机 EFI 密钥，打包容器不接触私钥。验证重打包 core 的 EFI 签名、依赖、脚本、文件元数据及其他 RPM 字节一致性。成功后打印 root 专用签名包目录；不安装、不修改启动项、不处理 NVIDIA 或 Legion 外置模块。该流程尚需实际容器验证，不能将单元测试视为安装或启动验收。
