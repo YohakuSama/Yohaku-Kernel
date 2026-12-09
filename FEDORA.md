@@ -73,3 +73,7 @@ sudo python3 tools/fedora-boot.py --kernel 7.3.8-3.yohaku.fc45.x86_64 --directsy
 - https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/24ee4a7789793c2d3ff0ccd812d3e205ce11df6e
 - https://lists.openwall.net/linux-kernel/2026/10/30/102
 - https://packages.fedoraproject.org/pkgs/linux-firmware/mt7xxx-firmware/
+
+实机更新结果（2026-12-09 20:35–20:37）：23 个官方 Fedora 固件包统一升级至 20261124-1.fc45，重新生成 Release 2 引导镜像后成功启动；MT7922 实际加载 WM Build Time 20261027203227，TSC 正常。Deep S3 唤醒仍出现 HIF_CTRL 00020007 超时、-110，固件重新加载后 Wi-Fi 已连接；CORB 仍出现。AMD DMCUB 与 ACPI AE_NOT_FOUND 在启动时仍出现。新版固件未消除上述异常。nvidia-settings 620.85.02 的 Wayland 会话自启动执行 -l 返回 1，手动执行 --load-config-only 同样返回 1 且无输出；进一步确认用户配置与 NV-CONTROL 支持，不将其判作内核驱动失败。
+
+构建记录：Release 3 首次 CI 源码审计与更新工具检查通过，但 GNU patch --fuzz=0 拒绝了新增补丁的不对称上下文。修正为前后各三行、保持新增 C 代码不变，并重新锁定补丁 blob。完整构建及实机仍未通过，不得绕过零 fuzz 检查。
