@@ -62,6 +62,7 @@ class ProfileTests(unittest.TestCase):
                     "block-cachy-mq-default.patch",
                     "dm-crypt-no-workqueue.patch",
                     "mm-le9uo.patch",
+                    "amd-acp-hda-async.patch",
                     "SECURITY_SELINUX",
                 ):
                     self.assertIn(marker, spec)

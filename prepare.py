@@ -34,6 +34,7 @@ PATCH_FILES = (
     "block-cachy-mq-default.patch",
     "dm-crypt-no-workqueue.patch",
     "mm-le9uo.patch",
+    "amd-acp-hda-async.patch",
 )
 
 
@@ -146,7 +147,8 @@ def make_spec(source, profile, input_id=None):
         "Patch3:         sched-cache-visited-cpus.patch\n"
         "Patch4:         block-cachy-mq-default.patch\n"
         "Patch5:         dm-crypt-no-workqueue.patch\n"
-        "Patch6:         mm-le9uo.patch"
+        "Patch6:         mm-le9uo.patch\n"
+        "Patch7:         amd-acp-hda-async.patch"
     )
     spec = replace_once(spec, "Patch1:         %{_patch_src}/misc/dkms-clang.patch\n%endif", patch_block)
     spec = replace_once(spec, "%setup -q %{?SOURCE10:-b 10} -n linux-%{_tag}", "%setup -q -n linux-" + KERNEL)
