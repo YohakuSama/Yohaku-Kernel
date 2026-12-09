@@ -37,7 +37,7 @@ python3 -m unittest discover -s tools -p 'test_fedora_preflight.py' -v
 sudo python3 tools/fedora-sign.py --candidate dist/gcc
 ```
 
-保留原始构建目录。脚本检查源码锁、五个 RPM 的身份及摘要、内核安全配置和 Nouveau/AMDGPU 模块路径。独立无网络签名容器只接收 EFI 镜像和本机 EFI 密钥，打包容器不接触私钥。验证重打包 core 的 EFI 签名、依赖、脚本、文件元数据及其他 RPM 字节一致性。成功后打印 root 专用签名包目录；不安装、不修改启动项、不处理 NVIDIA 或 Legion 外置模块。独立签名与基础启动已有实机记录，但完整 NVIDIA Open 签名部署尚未完成，不得视为项目验收。
+保留原始构建目录。脚本检查源码锁、五个 RPM 的身份及摘要、内核安全配置和 Nouveau/AMDGPU 模块路径。独立无网络签名容器只接收 EFI 镜像和本机 EFI 密钥，打包容器不接触私钥。验证重打包 core 的 EFI 签名、依赖、脚本、文件元数据及其他 RPM 字节一致性。成功后打印 root 专用签名包目录；不安装、不修改启动项、不处理 NVIDIA 或 Legion 外置模块。Release 2 后续实机已通过本地 EFI 签名、NVIDIA Open 五个模块逐个验签及启动；该签名工具自身仍只生成中间产物，完整自动化安装与 Release 3 验收尚未完成。
 
 ## 阶段 3：2026-12-09 普通 Fedora 实机故障记录与 Release 3 候选
 
@@ -64,3 +64,12 @@ sudo python3 tools/fedora-boot.py --kernel 7.3.8-3.yohaku.fc45.x86_64 --directsy
 ### Release 3 验收
 
 保持原版默认引导与 Release 2 回退。采用独立空构建目录，先进行 prepare.py、单元测试、完整零 fuzz 源码检查及 GCC RPM 构建，再按已审核流程独立签名；确认 DNF 不移除任何内核、宿主 zstd 通过、目标 Open 模块准确签名并核验引导。通过冷启动、休眠唤醒、真实音频/蓝牙/无线/显卡负载及日志验收前，不发布正式 Release。Release 2 的实机结果不继承为 Release 3 的通过记录。
+
+### MT7922 固件更新验证（待实机）
+
+2026-12-09 核对官方来源：当前实机 WM 固件 20260724143402。联发科 2026-10-30 公布 20261027203227，2026-12-04 的 linux-firmware 提交 24ee4a7789793c2d3ff0ccd812d3e205ce11df6e 更新 WM 固件至 20261202143312。上游提交没有说明修复 HIF_CTRL 恢复超时，不得提前标记解决。Fedora 45 官方稳定仓库公开版本 mt7xxx-firmware 为 20261124-1.fc45；先核对已安装 RPM、实际固件字符串与 initramfs 中的固件，再预览仅官方 Fedora 仓库的更新事务。注意 linux-firmware-whence 精确版本依赖，若牵连不相关软件包或移除回退内核，停止。不要手工覆盖 /usr/lib/firmware 中 RPM 管理的文件。更新后按目标内核重新验证引导镜像，重启核对 WM Build Time，保留同内核 A/B 结果。12 月固件尚未确认进入 Fedora 仓库。
+
+来源：
+- https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/24ee4a7789793c2d3ff0ccd812d3e205ce11df6e
+- https://lists.openwall.net/linux-kernel/2026/10/30/102
+- https://packages.fedoraproject.org/pkgs/linux-firmware/mt7xxx-firmware/
