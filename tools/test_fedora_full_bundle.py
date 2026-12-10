@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import importlib.util
+import stat
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parent
@@ -13,6 +15,62 @@ spec.loader.exec_module(full)
 
 
 class FullBundleTests(unittest.TestCase):
+    def test_akmods_key_aliases(self):
+        root = Path("/etc/pki/akmods")
+        alias = root / "private/private_key.priv"
+        target = alias.with_name("fedora-machine.priv")
+        cert = root / "certs/public_key.der"
+        cert_target = cert.with_name("fedora-machine.der")
+
+        def entry(mode, uid=0, gid=0, links=1):
+            return SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=gid, st_nlink=links)
+
+        entries = {alias: entry(stat.S_IFLNK | 0o777), target: entry(stat.S_IFREG | 0o640, gid=987),
+                   cert: entry(stat.S_IFLNK | 0o777), cert_target: entry(stat.S_IFREG | 0o644)}
+        def info(path):
+            return entries.get(path, entry(stat.S_IFDIR | 0o755))
+
+        with patch.object(Path, "lstat", autospec=True, side_effect=info), \
+             patch.object(full.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=987)), \
+             patch.object(full.os, "readlink", return_value=target.name):
+            self.assertEqual(full.check_akmods_file(alias, private=True), target)
+            entries[target].st_mode = stat.S_IFREG | 0o644
+            with self.assertRaisesRegex(RuntimeError, "Unsafe private key permissions"):
+                full.check_akmods_file(alias, private=True)
+            entries[target].st_mode = stat.S_IFREG | 0o640
+            entries[target].st_gid = 456
+            with self.assertRaisesRegex(RuntimeError, "unexpected group"):
+                full.check_akmods_file(alias, private=True)
+            entries[target].st_gid = 987
+            entries[target].st_uid = 1000
+            with self.assertRaisesRegex(RuntimeError, "root-owned regular"):
+                full.check_akmods_file(alias, private=True)
+            entries[target].st_uid = 0
+            entries[target].st_mode = stat.S_IFLNK | 0o777
+            with self.assertRaisesRegex(RuntimeError, "root-owned regular"):
+                full.check_akmods_file(alias, private=True)
+        with patch.object(Path, "lstat", autospec=True, side_effect=info), \
+             patch.object(full.os, "readlink", return_value="/tmp/fake.priv"):
+            with self.assertRaisesRegex(RuntimeError, "own directory"):
+                full.check_akmods_file(alias, private=True)
+        with patch.object(Path, "lstat", autospec=True, side_effect=info), \
+             patch.object(full.os, "readlink", return_value=str(cert_target)):
+            self.assertEqual(full.check_akmods_file(cert), cert_target)
+        entries[alias] = entry(stat.S_IFREG | 0o600)
+        with patch.object(Path, "lstat", autospec=True, side_effect=info):
+            self.assertEqual(full.check_akmods_file(alias, private=True), alias)
+
+    def test_akmods_pair_requires_matching_public_key_and_mok(self):
+        with patch.object(full, "run", side_effect=["public-key", "public-key"]), \
+             patch.object(full.u, "verify_mok_enrolled") as enrolled:
+            full.verify_akmods_pair(Path("private"), Path("certificate"))
+            enrolled.assert_called_once_with(Path("certificate"))
+        with patch.object(full, "run", side_effect=["key-one", "key-two"]), \
+             patch.object(full.u, "verify_mok_enrolled") as enrolled:
+            with self.assertRaisesRegex(RuntimeError, "do not match"):
+                full.verify_akmods_pair(Path("private"), Path("certificate"))
+            enrolled.assert_not_called()
+
     def test_preview_preserves_kernels_and_never_automatically_installs(self):
         command = full.preview_command([Path("/var/lib/yohaku-fedora/test.rpm")])
         self.assertIn("--assumeno", command)
