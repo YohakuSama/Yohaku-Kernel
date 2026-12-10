@@ -12,6 +12,11 @@ import stat
 import tempfile
 from pathlib import Path
 
+import sys
+
+# A sudo invocation must never create root-owned caches in the build checkout.
+sys.dont_write_bytecode = True
+
 from sign_payloads import read_payload
 
 TOOLS = Path(__file__).resolve().parent
