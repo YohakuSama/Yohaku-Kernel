@@ -498,7 +498,11 @@ def verify_driver_candidate(base, kver, running, devel):
     run("rpm", "-V", "--nomtime", "--noscripts", name)
 
 
-def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_source=None, driver_only=False):
+def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_source=None,
+                driver_only=False, akmod="akmod-nvidia-open", origin_check=None):
+    require(akmod in ("akmod-nvidia-open", "akmod-nvidia"), "Unsupported NVIDIA akmod")
+    require(origin_check is not None or akmod == "akmod-nvidia-open", "Dual-mode akmod requires conventional Fedora")
+    require(origin_check is None or not driver_only, "Conventional Fedora uses full bundles")
     work = Path(tempfile.mkdtemp(prefix="candidate-", dir=STATE))
     print("Persistent build directory:", work, flush=True)
     input_dir, output, context = work / "input", work / "bundle", work / "context"
@@ -518,11 +522,21 @@ def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_sour
     copied_devel = context / "kernel-devel.rpm"
     shutil.copyfile(devel, copied_devel)
     require(sha(copied_devel) == sha(devel), "Copied kernel-devel digest mismatch")
-    image = prepare_driver_image(context, base, kver, old, evr, kmod_evr)
-    require(
-        booted_deployment(require_clean_pending=False)["checksum"] == initial["checksum"],
-        "Booted deployment changed during build",
-    )
+    image = (prepare_driver_image(context, base, kver, old, evr, kmod_evr)
+             if akmod == "akmod-nvidia-open" else
+             prepare_driver_image(context, base, kver, old, evr, kmod_evr, akmod))
+    if origin_check is None:
+        require(booted_deployment(require_clean_pending=False)["checksum"] == initial["checksum"],
+                "Booted deployment changed during build")
+    else:
+        require(origin_check() == initial["checksum"], "Conventional Fedora boot or driver state changed")
+        if base != "kernel-yohaku":
+            names = ("clang", "lld", "llvm")
+            expected = set((source / "build-environment.txt").read_text().splitlines())
+            actual = run("podman", "run", "--rm", "--network=none", image,
+                         "rpm", "-q", *names, capture=True).splitlines()
+            require(len(actual) == len(names) and set(actual) <= expected,
+                    "External driver toolchain differs from frozen kernel toolchain")
     env_args = [
         "-e",
         "KERNEL_BASE=" + base,
@@ -532,6 +546,8 @@ def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_sour
         "DRIVER_EVR=" + evr,
         "-e",
         "KMOD_EVR=" + kmod_evr,
+        "-e",
+        "NVIDIA_AKMOD=" + akmod,
         "-e",
         "LEGION_ENABLED=" + ("1" if legion_info else "0"),
     ]
@@ -543,6 +559,8 @@ def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_sour
             "LEGION_COMMIT=" + legion_info["commit"],
         ]
     run_signing_pipeline(work, input_dir, output, image, env_args, bool(legion_info))
+    if origin_check is not None:
+        require(origin_check() == initial["checksum"], "Conventional Fedora boot or driver state changed")
     sums = manifest(output / "SHA256SUMS")
     files = list(output.glob("*.rpm"))
     expected_count = 7 if legion_info else 6
@@ -553,6 +571,7 @@ def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_sour
         "kernel": kver,
         "driver": evr,
         "kmod": kmod_evr,
+        "nvidia_akmod": akmod,
         "legion": legion_info,
         "origin": initial["checksum"],
         "driver_only": driver_only,
@@ -582,7 +601,10 @@ def load_bundle(path):
     require(isinstance(info.get("driver_only", False), bool)
             and not (info.get("driver_only") and legion_info), "Invalid driver-only bundle")
     legion_pkg = "kmod-legion-laptop-" + kver
-    expected = parts | {"kmod-nvidia-open-" + kver}
+    akmod = info.get("nvidia_akmod", "akmod-nvidia-open")
+    require(akmod in ("akmod-nvidia-open", "akmod-nvidia"), "Unknown NVIDIA package family")
+    nvidia_pkg = akmod.replace("akmod-", "kmod-", 1) + "-" + kver
+    expected = parts | {nvidia_pkg}
     if legion_info:
         expected.add(legion_pkg)
     files = sorted(path.glob("*.rpm"))
@@ -596,7 +618,7 @@ def load_bundle(path):
         found.add(name)
         if name in parts:
             require(rpm_kver == kver, "Mixed kernel versions")
-        elif name == "kmod-nvidia-open-" + kver:
+        elif name == nvidia_pkg:
             require(rpm_evr == kmod_evr, "Mixed NVIDIA versions")
         elif name == legion_pkg:
             expected_legion_evr = f"{legion_info['version']}-2.git{legion_info['commit'][:8]}.fc45"
