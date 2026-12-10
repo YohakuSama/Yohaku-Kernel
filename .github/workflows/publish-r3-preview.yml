@@ -1,0 +1,79 @@
+name: Publish verified R3 preview
+
+on:
+  push:
+    branches: [publish-r3-preview]
+    paths:
+      - '.github/workflows/publish-r3-preview.yml'
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-r3-preview
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'YohakuSama/Yohaku-Kernel'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: YohakuSama/Yohaku-Kernel
+      BUILD_COMMIT: a4f7c56d86bb20beaf4a8d1656ecac0cf250cffd
+      BUILD_RUN: '48304183758'
+      ARTIFACT_ID: '16303085431'
+      ARTIFACT_SHA256: 736d3edcc1f81df4e8d5c6693a2d44b17de20254ac57e3c188127d1719876140
+      RELEASE_TAG: v0.2.0-r3-preview
+    steps:
+      - name: Verify original successful CI run and immutable artifact metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN" |
+            jq -e --arg commit "$BUILD_COMMIT" '
+              .head_sha == $commit and .status == "completed" and .conclusion == "success"
+            ' >/dev/null
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID" |
+            jq -e --arg commit "$BUILD_COMMIT" --arg digest "sha256:$ARTIFACT_SHA256" --argjson run "$BUILD_RUN" '
+              .name == "kernel-candidate-gcc" and .expired == false and .digest == $digest
+              and .workflow_run.id == $run and .workflow_run.head_sha == $commit
+            ' >/dev/null
+      - name: Download original ZIP and verify SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID/zip" > kernel-candidate-gcc.zip
+          printf '%s  kernel-candidate-gcc.zip\n' "$ARTIFACT_SHA256" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Publish as an explicitly non-stable pre-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite assets." >&2
+            exit 1
+          fi
+          if gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Tag already exists; refusing to reuse it." >&2
+            exit 1
+          fi
+          cat > release-notes.md <<'NOTES'
+          **Testing pre-release; not a stable release.**
+
+          Original successful GCC CI artifact for Linux 7.3.8-3.yohaku.fc45.x86_64, built from commit a4f7c56d86bb20beaf4a8d1656ecac0cf250cffd (run 48304183758). The original ZIP is attached byte-for-byte, with a SHA-256 checksum.
+
+          AMD ACP/HDA resume fix: candidate, not yet validated on hardware. MT7922 resume timeout and AMD display/ACPI issues remain under investigation.
+
+          Requires the reviewed Fedora deployment procedure, local EFI signing and verified NVIDIA Open modules. Do not directly install unsigned packages or disable Secure Boot, SELinux, lockdown or module-signature enforcement. Retain known-good fallback kernels.
+          NOTES
+          gh release create "$RELEASE_TAG" kernel-candidate-gcc.zip SHA256SUMS \
+            --repo "$GH_REPO" --target "$BUILD_COMMIT" \
+            --title "Yohaku 0.2.0 R3 preview (GCC)" \
+            --notes-file release-notes.md --prerelease --latest=false
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json url,isDraft,isPrerelease,assets |
+            jq -e '.isDraft == false and .isPrerelease == true and ([.assets[].name] | sort) == ["SHA256SUMS","kernel-candidate-gcc.zip"]'
