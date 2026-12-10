@@ -145,21 +145,42 @@ def make_spec(source, profile, input_id=None):
     spec = replace_once(spec, "Source1:        https://raw.githubusercontent.com/CachyOS/linux-cachyos/master/linux-cachyos/config", "Source1:        cachyos.config")
     spec = replace_once(spec, "Patch0:         %{_patch_src}/sched/0001-bore-cachy.patch", "Patch0:         bore.patch")
     patch_block = (
-        "Patch1:         dkms-clang.patch\n"
+        f"Patch1:         {PATCH_FILES[1]}\n"
         "%endif\n"
-        "Patch2:         ogc-group-cpus.patch\n"
-        "Patch3:         sched-cache-visited-cpus.patch\n"
-        "Patch4:         block-cachy-mq-default.patch\n"
-        "Patch5:         dm-crypt-no-workqueue.patch\n"
-        "Patch6:         mm-le9uo.patch\n"
-        "Patch7:         amd-acp-hda-async.patch\n"
-        "Patch8:         amdgpu-rgba8888.patch\n"
-        "Patch9:         amdgpu-rgba8888-dce-crossbar.patch\n"
-        "Patch10:         mt7922-hif-diagnostics.patch\n"
-        "Patch11:         amdgpu-dmub-diagnostics.patch"
+        + "\n".join(f"Patch{i}:         {name}" for i, name in enumerate(PATCH_FILES[2:], start=2))
     )
     spec = replace_once(spec, "Patch1:         %{_patch_src}/misc/dkms-clang.patch\n%endif", patch_block)
     spec = replace_once(spec, "%setup -q %{?SOURCE10:-b 10} -n linux-%{_tag}", "%setup -q -n linux-" + KERNEL)
+
+    # The vendor recipe reserves Patch10+ for optional NVIDIA builds.
+    # Yohaku builds only the kernel here; keep NVIDIA Open separate.
+    spec = replace_once(
+        spec,
+        "# Indexes 0-9 are reserved for the kernel. 10-19 will be reserved for NVIDIA",
+        "# Yohaku kernel patch indexes follow PATCH_FILES",
+    )
+    spec = replace_once(
+        spec,
+        "%if %{_build_nv}\nPatch10:        %{_patch_src}/misc/nvidia/0001-Enable-atomic-kernel-modesetting-by-default.patch\n%endif\n",
+        "",
+    )
+    spec = replace_once(
+        spec,
+        "%if %{_build_nv}\ncd %{_builddir}/%{_nv_pkg}/kernel-open\n%patch -P 10 -p1\ncd ..\n%autopatch -p1 -v -m 11 -M 19\n%endif\n",
+        "",
+    )
+    # A source audit alone is insufficient: the actual RPM prep must
+    # apply the same ordered stack. Fail before the expensive compile.
+    spec = replace_once(
+        spec, "%autopatch -p1 -v -M 9",
+        f"%autopatch -p1 -v -M {len(PATCH_FILES) - 1}\n"
+        "    grep -Fq 'Yohaku HIF reply candidate:' drivers/net/wireless/mediatek/mt76/mt7921/mcu.c || exit 1\n"
+        "    grep -Fq 'Yohaku suspended MCU RX:' drivers/net/wireless/mediatek/mt76/mt7921/mcu.c || exit 1\n"
+        "    grep -Fq 'Yohaku DMUB failure:' drivers/gpu/drm/amd/display/dc/dc_dmub_srv.c || exit 1\n"
+        "    grep -Fq 'SURFACE_PIXEL_FORMAT_GRPH_RGBA8888' drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c || exit 1\n"
+        "    grep -Fq 'async suspend disabled to avoid ACP/HD Audio power up race' drivers/pci/quirks.c || exit 1\n"
+        "    echo 'PASS: RPM prep applied R3/R4 hardware patches'",
+    )
 
     anchor = "    # Enable Secure boot support\n"
     config = """    # Yohaku: Zen 4 Dragon Range Dual-CCD, Fedora Atomic, zram/MGLRU/le9uo, LUKS/NVMe, BBRv3, and security gates.

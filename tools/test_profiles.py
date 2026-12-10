@@ -3,6 +3,7 @@
 """Tests of generated RPM recipes, patch stack invariants, and PGO profile gating."""
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -70,6 +71,18 @@ class ProfileTests(unittest.TestCase):
                     "SECURITY_SELINUX",
                 ):
                     self.assertIn(marker, spec)
+                declared = re.findall(r"^Patch(\d+):\s+(\S+)$", spec, re.M)
+                self.assertEqual(declared, [(str(i), name) for i, name in enumerate(prepare.PATCH_FILES)])
+                prep = spec.split("\n%prep\n", 1)[1].split("\n%build\n", 1)[0]
+                autopatches = re.findall(r"^%autopatch .+$", prep, re.M)
+                self.assertEqual(autopatches, [f"%autopatch -p1 -v -M {len(prepare.PATCH_FILES) - 1}"])
+                self.assertNotIn("%patch -P 10", prep)
+                self.assertNotIn("Enable-atomic-kernel-modesetting-by-default.patch", spec)
+                for marker in ("Yohaku HIF reply candidate:", "Yohaku suspended MCU RX:",
+                               "Yohaku DMUB failure:", "SURFACE_PIXEL_FORMAT_GRPH_RGBA8888",
+                               "async suspend disabled to avoid ACP/HD Audio power up race"):
+                    self.assertIn(marker, prep)
+                self.assertIn("PASS: RPM prep applied R3/R4 hardware patches", prep)
                 self.assertNotIn("6.12.9-cb1.0", spec)
                 self.assertNotIn(".lto.lto", spec)
                 self.assertEqual(
