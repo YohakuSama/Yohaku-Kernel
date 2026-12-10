@@ -398,7 +398,7 @@ def driver_image_packages(base):
     return DRIVER_BUILD_PACKAGES + (() if base == "kernel-yohaku" else ("clang", "lld", "llvm"))
 
 
-def compatible_driver_image(tag, base, evr, kmod_evr, akmod="akmod-nvidia-open"):
+def compatible_driver_image(tag, base, evr, kmod_evr, akmod="akmod-nvidia-open", compiler_packages=()):
     """Only use a local root-owned image with exact NVIDIA packages and tools."""
     try:
         iid = run("podman", "image", "inspect", "--format", "{{.Id}}", tag, capture=True).strip()
@@ -418,22 +418,30 @@ esac
 srpm="$(readlink -f "/usr/src/akmods/$src.latest")"
 [[ -f "$srpm" && "$(rpm -qp --qf '%{NAME}' "$srpm")" == "$src" ]]
 [[ "$(rpm -qp --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' "$srpm")" == "$kmod" ]]
+if [[ "$akmod" == akmod-nvidia ]]; then
+    [[ "$(rpm -q --qf '%{EPOCHNUM}:%{VERSION}' xorg-x11-drv-nvidia-kmodsrc)" == "${driver%-*}" ]]
+fi
 rpm -q "$@" >/dev/null
 [[ "$(rpm -q --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' zstd libzstd libzstd-devel | sort -u | wc -l)" -eq 1 ]]
-''', "check-driver-image", evr, kmod_evr, akmod, *driver_image_packages(base))
+''', "check-driver-image", evr, kmod_evr, akmod, *driver_image_packages(base), *compiler_packages)
         return iid
     except (subprocess.CalledProcessError, RuntimeError, OSError):
         return None
 
 
-def prepare_driver_image(context, base, kver, old, evr, kmod_evr, akmod="akmod-nvidia-open"):
+def prepare_driver_image(context, base, kver, old, evr, kmod_evr, akmod="akmod-nvidia-open", compiler_packages=()):
     """Reuse an exact previous driver toolchain; install only new kernel-devel."""
     require(akmod in ("akmod-nvidia-open", "akmod-nvidia"), "Unsupported NVIDIA akmod package")
+    for pkg in compiler_packages:
+        require(re.fullmatch(r"(?:clang|lld|llvm)-[A-Za-z0-9._+~^:-]+\.x86_64", pkg) is not None,
+                "Invalid compiler package pin")
     image = "localhost/yohaku-update:" + kver
     old_image = "localhost/yohaku-update:" + old
     for tag in dict.fromkeys((image, old_image)):
-        prior = (compatible_driver_image(tag, base, evr, kmod_evr) if akmod == "akmod-nvidia-open"
-                 else compatible_driver_image(tag, base, evr, kmod_evr, akmod))
+        if akmod == "akmod-nvidia-open" and not compiler_packages:
+            prior = compatible_driver_image(tag, base, evr, kmod_evr)
+        else:
+            prior = compatible_driver_image(tag, base, evr, kmod_evr, akmod, compiler_packages)
         if not prior:
             continue
         # A candidate may have the same NEVRA but different content. Always
@@ -465,7 +473,8 @@ def prepare_driver_image(context, base, kver, old, evr, kmod_evr, akmod="akmod-n
     require(cache.is_dir() and not cache.is_symlink() and cache.stat().st_uid == 0
             and cache.stat().st_mode & 0o077 == 0, "Unsafe driver download cache")
     dnf = "dnf -y --setopt=keepcache=True --setopt=max_parallel_downloads=8"
-    packages = " ".join(driver_image_packages(base))
+    packages = " ".join(driver_image_packages(base) + tuple(compiler_packages))
+    kmodsrc = "xorg-x11-drv-nvidia-kmodsrc-$DRIVER_EVR.x86_64" if akmod == "akmod-nvidia" else ""
     dockerfile = f"""FROM registry.fedoraproject.org/fedora:45
 RUN {dnf} --refresh distro-sync && {dnf} install \\
  https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-45.noarch.rpm \\
@@ -474,7 +483,7 @@ RUN {dnf} install fedora-workstation-repositories
 ARG DRIVER_EVR
 ARG KMOD_EVR
 RUN {dnf} --refresh --enablerepo=rpmfusion-nonfree-nvidia-driver --enablerepo=rpmfusion-nonfree-updates-testing --setopt=install_weak_deps=False install \\
- {akmod}-$KMOD_EVR.x86_64 xorg-x11-drv-nvidia-$DRIVER_EVR.x86_64 {packages}
+ {akmod}-$KMOD_EVR.x86_64 xorg-x11-drv-nvidia-$DRIVER_EVR.x86_64 {kmodsrc} {packages}
 RUN {dnf} distro-sync zstd libzstd libzstd-devel
 COPY kernel-devel.rpm /tmp/kernel-devel.rpm
 RUN rpm -K --nosignature /tmp/kernel-devel.rpm && rpm -i --nosignature /tmp/kernel-devel.rpm && rm /tmp/kernel-devel.rpm
@@ -522,9 +531,20 @@ def make_bundle(source, evr, kmod_evr, initial, include_legion=True, legion_sour
     copied_devel = context / "kernel-devel.rpm"
     shutil.copyfile(devel, copied_devel)
     require(sha(copied_devel) == sha(devel), "Copied kernel-devel digest mismatch")
-    image = (prepare_driver_image(context, base, kver, old, evr, kmod_evr)
-             if akmod == "akmod-nvidia-open" else
-             prepare_driver_image(context, base, kver, old, evr, kmod_evr, akmod))
+    compiler_packages = ()
+    if origin_check is not None and base != "kernel-yohaku":
+        environment = (source / "build-environment.txt").read_text().splitlines()
+        pins = []
+        for name in ("clang", "lld", "llvm"):
+            matching = [line for line in environment
+                        if re.fullmatch(re.escape(name) + r"-[0-9][A-Za-z0-9._+~^:-]*\.x86_64", line)]
+            require(len(matching) == 1, "Missing or ambiguous frozen compiler RPM: " + name)
+            pins.append(matching[0])
+        compiler_packages = tuple(pins)
+    if akmod == "akmod-nvidia-open" and not compiler_packages:
+        image = prepare_driver_image(context, base, kver, old, evr, kmod_evr)
+    else:
+        image = prepare_driver_image(context, base, kver, old, evr, kmod_evr, akmod, compiler_packages)
     if origin_check is None:
         require(booted_deployment(require_clean_pending=False)["checksum"] == initial["checksum"],
                 "Booted deployment changed during build")
