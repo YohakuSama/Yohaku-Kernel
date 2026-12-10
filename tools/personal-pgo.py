@@ -432,6 +432,7 @@ def main():
         ld = state / "yohaku_ld_profile.txt"
         final_inputs = {"yohaku.afdo": afdo, "yohaku_cc_profile.txt": cc, "yohaku_ld_profile.txt": ld}
         if step == "accept":
+            require(not args.build_only, "Final kernel already booted; omit --build-only for acceptance")
             final = state / PROFILES[2]
             release = verify_build(final, PROFILES[2], final_inputs)
             require(platform.release() == release, "Wrong final optimized kernel")
@@ -444,14 +445,14 @@ def main():
                 "--output", report, "--suspend", *(["--fedora"] if args.fedora else []))
             return
 
-        # Freeze toolchain and converter before collecting private samples.
+        # Freeze the builder now; defer the converter until before the first sampling.
         image = ensure_image(state, "builder", TOOLS / "pgo-builder.Containerfile", builder=True)
-        converter = ensure_image(state, "converter", TOOLS / "pgo-converter.Containerfile")
         mirror = ensure_mirror(state)
         train = build(state, image, mirror, PROFILES[0], {}, resume=args.resume_build, jobs=args.jobs)
         if step == "start":
             finish(train)
             return
+        converter = ensure_image(state, "converter", TOOLS / "pgo-converter.Containerfile")
         if step == "afdo":
             raw = record(state, train, "afdo", args.training_seconds, conventional=args.fedora)
             convert(state, train, raw, [afdo], converter, "convert-afdo",
