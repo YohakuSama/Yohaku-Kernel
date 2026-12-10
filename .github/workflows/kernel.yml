@@ -68,7 +68,8 @@ jobs:
             sources.lock.json
   build:
     needs: audit
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # R5 personal PGO is built on the target host; CI runs only the source audit.
+    if: github.ref_name != 'research/r5-full' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
