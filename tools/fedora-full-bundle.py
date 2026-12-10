@@ -3,6 +3,7 @@
 """Prepare a complete signed R5 bundle on conventional Fedora; never install."""
 import argparse
 import fcntl
+import grp
 import hashlib
 import importlib.util
 import json
@@ -67,6 +68,50 @@ def origin_identity():
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def check_akmods_file(path, private=False, trusted_root=Path("/etc/pki/akmods")):
+    """Accept the standard root-owned akmods alias, not arbitrary symlinks."""
+    directory = trusted_root / ("private" if private else "certs")
+    require(path.parent == directory, "Unexpected akmods key directory")
+    for parent in (directory, *directory.parents):
+        st = parent.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022,
+                "Unsafe akmods key directory: " + str(parent))
+    alias = path.lstat()
+    require(alias.st_uid == 0, "Akmods key alias must be owned by root: " + str(path))
+    if stat.S_ISLNK(alias.st_mode):
+        target = Path(os.readlink(path))
+        if not target.is_absolute():
+            target = directory / target
+        require(target.parent == directory and target.name not in (path.name, "", ".", ".."),
+                "Akmods key alias must point to a file in its own directory")
+    else:
+        target = path
+    st = target.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1,
+            "Expected a root-owned regular akmods key target: " + str(target))
+    require(not st.st_mode & 0o022, "Writable akmods key target: " + str(target))
+    if private:
+        require(not st.st_mode & 0o007 and not st.st_mode & 0o110,
+                "Unsafe private key permissions: " + str(target))
+        if st.st_mode & 0o040:
+            try:
+                groups = {0, grp.getgrnam("akmods").gr_gid}
+            except KeyError:
+                groups = {0}
+            require(st.st_gid in groups, "Private key readable by an unexpected group")
+    return target
+
+
+def verify_akmods_pair(private, certificate):
+    # Compare public keys only; never print or export private key bytes.
+    key_pub = run("openssl", "pkey", "-in", private, "-pubout", capture=True)
+    cert_pub = run("openssl", "x509", "-inform", "DER", "-in", certificate,
+                   "-pubkey", "-noout", capture=True)
+    require(bool(key_pub.strip()) and key_pub.strip() == cert_pub.strip(),
+            "Akmods private key and enrolled certificate do not match")
+    u.verify_mok_enrolled(certificate)
+
+
 def preflight():
     sign.preflight()
     require("AMD Ryzen 9 7945HX" in Path("/proc/cpuinfo").read_text()
@@ -79,9 +124,9 @@ def preflight():
     require(not Path("/sys/module/nouveau").exists()
             and run("modinfo", "-F", "license", "nvidia", capture=True).strip() == "Dual MIT/GPL",
             "Running NVIDIA Open driver required")
-    for name in ("private_key.priv", "public_key.der"):
-        sign.check_root_file(u.KEYS[name], private=name == "private_key.priv")
-    u.verify_mok_enrolled(u.KEYS["public_key.der"])
+    private = check_akmods_file(u.KEYS["private_key.priv"], private=True)
+    certificate = check_akmods_file(u.KEYS["public_key.der"])
+    verify_akmods_pair(private, certificate)
     require(pre.zstd_roundtrip(), "Host zstd check failed")
     require(shutil.which("perf") is not None, "Install perf from Fedora before training")
     versions = pre.stock_versions(run("rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}.%{ARCH}\n",
