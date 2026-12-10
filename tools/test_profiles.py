@@ -63,6 +63,10 @@ class ProfileTests(unittest.TestCase):
                     "dm-crypt-no-workqueue.patch",
                     "mm-le9uo.patch",
                     "amd-acp-hda-async.patch",
+                    "amdgpu-rgba8888.patch",
+                    "amdgpu-rgba8888-dce-crossbar.patch",
+                    "mt7922-hif-diagnostics.patch",
+                    "amdgpu-dmub-diagnostics.patch",
                     "SECURITY_SELINUX",
                 ):
                     self.assertIn(marker, spec)

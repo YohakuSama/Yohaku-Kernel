@@ -1,0 +1,61 @@
+Subject: wifi: mt76: record MT7922 PCIe suspend MCU event headers
+
+Temporary Yohaku R4 diagnostic instrumentation. Record only headers, not
+payloads, for MT7922 during suspended state and HIF response parsing.
+Preserve original response handling, timeouts and reset behavior. This
+is not an upstream fix and must not be treated as a resume repair.
+---
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7921/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7921/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7921/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7921/mcu.c
+@@ -28,8 +28,14 @@
+ 		return -ETIMEDOUT;
+ 	}
+ 
+-	rxd = (struct mt76_connac2_mcu_rxd *)skb->data;
+-	if (seq != rxd->seq)
++	rxd = (struct mt76_connac2_mcu_rxd *)skb->data;
++	if (cmd == MCU_UNI_CMD(HIF_CTRL) && mt76_is_mmio(mdev) &&
++	    mt76_chip(mdev) == 0x7922 && skb->len >= sizeof(*rxd))
++		dev_info_ratelimited(mdev->dev,
++			"Yohaku HIF reply candidate: expected=%d seq=%u eid=%02x ext=%02x option=%02x len=%u\n",
++			seq, rxd->seq, rxd->eid, rxd->ext_eid, rxd->option,
++			skb->len);
++	if (seq != rxd->seq)
+ 		return -EAGAIN;
+ 
+ 	if (cmd == MCU_CMD(PATCH_SEM_CONTROL) ||
+@@ -48,8 +54,13 @@
+ 		struct mt76_connac_mcu_uni_event *event;
+ 
+ 		skb_pull(skb, sizeof(*rxd));
+-		event = (struct mt76_connac_mcu_uni_event *)skb->data;
+-		ret = le32_to_cpu(event->status);
++		event = (struct mt76_connac_mcu_uni_event *)skb->data;
++		ret = le32_to_cpu(event->status);
++		if (cmd == MCU_UNI_CMD(HIF_CTRL) && mt76_is_mmio(mdev) &&
++		    mt76_chip(mdev) == 0x7922 && skb->len >= sizeof(*event))
++			dev_info_ratelimited(mdev->dev,
++				"Yohaku HIF response: seq=%d cid=%02x status=%d\n",
++				seq, event->cid, ret);
+ 		/* skip invalid event */
+ 		if (mcu_cmd != event->cid)
+ 			ret = -EAGAIN;
+@@ -357,9 +368,14 @@
+ 		return;
+ 	}
+ 
+-	rxd = (struct mt76_connac2_mcu_rxd *)skb->data;
+-
+-	if (rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT) {
++	rxd = (struct mt76_connac2_mcu_rxd *)skb->data;
++	if (mt76_is_mmio(&dev->mt76) && mt76_chip(&dev->mt76) == 0x7922 &&
++	    READ_ONCE(dev->pm.suspended) && skb->len >= sizeof(*rxd))
++		dev_info_ratelimited(dev->mt76.dev,
++			"Yohaku suspended MCU RX: seq=%u eid=%02x ext=%02x option=%02x len=%u\n",
++			rxd->seq, rxd->eid, rxd->ext_eid, rxd->option, skb->len);
++
++	if (rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT) {
+ 		mt7921_mcu_uni_rx_unsolicited_event(dev, skb);
+ 		return;
+ 	}
