@@ -11,9 +11,16 @@ if [[ "$KERNEL_ONLY" == 0 ]]; then
     : "${DRIVER_EVR:?}" "${KMOD_EVR:?}"
 else
     KMOD_EVR=""
-    [[ "${LEGION_ENABLED:-0}" == 0 && "${KERNEL_BASE:-kernel-yohaku}" == kernel-yohaku ]]
+    [[ "${LEGION_ENABLED:-0}" == 0 ]]
 fi
 KERNEL_BASE="${KERNEL_BASE:-kernel-yohaku}"
+case "$KERNEL_BASE" in kernel-yohaku|kernel-yohaku-lto|kernel-yohaku-afdo-train-lto|kernel-yohaku-afdo-lto|kernel-yohaku-propeller-train-lto|kernel-yohaku-propeller-lto) ;; *) exit 1;; esac
+NVIDIA_AKMOD="${NVIDIA_AKMOD:-akmod-nvidia-open}"
+case "$NVIDIA_AKMOD" in
+    akmod-nvidia-open) nvidia_source=nvidia-open-kmod; open_flags=();;
+    akmod-nvidia) nvidia_source=nvidia-kmod; open_flags=(--define "_with_kmod_nvidia_open 1" --with kmod_nvidia_open);;
+    *) exit 1;;
+esac
 LEGION_ENABLED="${LEGION_ENABLED:-0}"
 [[ ! -e /run/ostree-booted ]]
 phase="${1:?Specify prepare or package}"
@@ -23,7 +30,7 @@ nvidia_names=(nvidia nvidia-drm nvidia-modeset nvidia-uvm nvidia-peermem)
 if [[ "$KERNEL_ONLY" == 0 ]]; then
     version="${DRIVER_EVR#*:}"
     version="${version%%-*}"
-    [[ "$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' akmod-nvidia-open)" == "$KMOD_EVR" ]]
+    [[ "$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' "$NVIDIA_AKMOD")" == "$KMOD_EVR" ]]
     [[ "$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' xorg-x11-drv-nvidia)" == "$DRIVER_EVR" ]]
     [[ -x "/usr/src/kernels/$KVER/scripts/sign-file" ]]
 fi
@@ -163,6 +170,12 @@ else
     grep -qx 'CONFIG_LTO_CLANG_THIN=y' "${configs[0]}"
     is_clang=1
 fi
+case "$KERNEL_BASE" in
+    kernel-yohaku-afdo*|kernel-yohaku-propeller*) grep -qx "CONFIG_AUTOFDO_CLANG=y" "${configs[0]}";;
+esac
+case "$KERNEL_BASE" in
+    kernel-yohaku-propeller*) grep -qx "CONFIG_PROPELLER_CLANG=y" "${configs[0]}";;
+esac
 if [[ "$KERNEL_ONLY" == 1 ]]; then
     grep -qx 'CONFIG_DRM_NOUVEAU=m' "${configs[0]}"
     grep -qx 'CONFIG_DRM_AMDGPU=m' "${configs[0]}"
@@ -180,9 +193,9 @@ if [[ "$phase" == prepare ]]; then
         echo "PASS: kernel-only EFI extraction, Nouveau and AMDGPU package paths"
         exit 0
     fi
-srpm="$(readlink -f /usr/src/akmods/nvidia-open-kmod.latest)"
+srpm="$(readlink -f "/usr/src/akmods/$nvidia_source.latest")"
 [[ -f "$srpm" ]]
-[[ "$(rpm -qp --qf '%{NAME}' "$srpm")" == nvidia-open-kmod ]]
+[[ "$(rpm -qp --qf '%{NAME}' "$srpm")" == "$nvidia_source" ]]
 [[ "$(rpm -qp --qf '%{VERSION}' "$srpm")" == "$version" ]]
 [[ "$(rpm -qp --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' "$srpm")" == "$KMOD_EVR" ]]
 smp_mflags="-j$(nproc)"
@@ -195,6 +208,7 @@ rpmbuild \
     --define "kernels $KVER" \
     --define "_smp_mflags $smp_mflags" \
     --define "_kmodtool_signmodules 0" \
+    "${open_flags[@]}" \
     --rebuild "$srpm"
 packages=(/tmp/nvidia-build/RPMS/*/kmod-nvidia-open-*.rpm)
 [[ "${#packages[@]}" -eq 1 ]]
