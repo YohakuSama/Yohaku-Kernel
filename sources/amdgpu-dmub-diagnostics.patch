@@ -1,0 +1,107 @@
+Subject: drm/amd/display: record DMUB failure caller and command header
+
+Temporary Yohaku R4 diagnostic instrumentation. Preserve existing error
+handling; print the failing operation and status, and the first command
+header for an idle-wait failure when available. Do not dump payloads.
+This is not an upstream fix.
+---
+diff --git a/drivers/gpu/drm/amd/display/dc/dc_dmub_srv.c b/drivers/gpu/drm/amd/display/dc/dc_dmub_srv.c
+--- a/drivers/gpu/drm/amd/display/dc/dc_dmub_srv.c
++++ b/drivers/gpu/drm/amd/display/dc/dc_dmub_srv.c
+@@ -50,8 +50,10 @@
+ 	dc_srv->ctx = dc->ctx;
+ }
+ 
+-static void dc_dmub_srv_handle_failure(struct dc_dmub_srv *dc_dmub_srv)
+-{
++static void dc_dmub_srv_handle_failure(struct dc_dmub_srv *dc_dmub_srv,
++				       const char *caller, enum dmub_status status)
++{
++	DC_LOG_ERROR("Yohaku DMUB failure: %s status=%d\n", caller, status);
+ 	dc_dmub_srv_log_diagnostic_data(dc_dmub_srv);
+ 	if (dc_dmub_srv->ctx->dc->debug.enable_dmu_recovery)
+ 		dm_helpers_dmu_timeout(dc_dmub_srv->ctx);
+@@ -98,7 +100,7 @@
+ 
+ 	if (status != DMUB_STATUS_OK) {
+ 		DC_ERROR("Error waiting for DMUB idle: status=%d\n", status);
+-		dc_dmub_srv_handle_failure(dc_dmub_srv);
++		dc_dmub_srv_handle_failure(dc_dmub_srv, __func__, status);
+ 	}
+ 
+ 	return status == DMUB_STATUS_OK;
+@@ -113,7 +115,7 @@
+ 	status = dmub_srv_clear_inbox0_ack(dmub);
+ 	if (status != DMUB_STATUS_OK) {
+ 		DC_ERROR("Error clearing INBOX0 ack: status=%d\n", status);
+-		dc_dmub_srv_handle_failure(dc_dmub_srv);
++		dc_dmub_srv_handle_failure(dc_dmub_srv, __func__, status);
+ 	}
+ }
+ 
+@@ -126,7 +128,7 @@
+ 	status = dmub_srv_wait_for_inbox0_ack(dmub, MAX_WAIT_US);
+ 	if (status != DMUB_STATUS_OK) {
+ 		DC_ERROR("Error waiting for INBOX0 HW Lock Ack\n");
+-		dc_dmub_srv_handle_failure(dc_dmub_srv);
++		dc_dmub_srv_handle_failure(dc_dmub_srv, __func__, status);
+ 	}
+ }
+ 
+@@ -140,7 +142,7 @@
+ 	status = dmub_srv_send_inbox0_cmd(dmub, data);
+ 	if (status != DMUB_STATUS_OK) {
+ 		DC_ERROR("Error sending INBOX0 cmd\n");
+-		dc_dmub_srv_handle_failure(dc_dmub_srv);
++		dc_dmub_srv_handle_failure(dc_dmub_srv, __func__, status);
+ 	}
+ }
+ 
+@@ -178,7 +180,7 @@
+ 	if (status != DMUB_STATUS_OK) {
+ 		if (status != DMUB_STATUS_POWER_STATE_D3) {
+ 			DC_ERROR("Error starting DMUB execution: status=%d\n", status);
+-			dc_dmub_srv_handle_failure(dc_dmub_srv);
++			dc_dmub_srv_handle_failure(dc_dmub_srv, __func__, status);
+ 		}
+ 		return false;
+ 	}
+@@ -227,7 +229,7 @@
+ 		if (status != DMUB_STATUS_OK) {
+ 			if (status != DMUB_STATUS_POWER_STATE_D3) {
+ 				DC_ERROR("Error queueing DMUB command: status=%d\n", status);
+-				dc_dmub_srv_handle_failure(dc_dmub_srv);
++				dc_dmub_srv_handle_failure(dc_dmub_srv, __func__, status);
+ 			}
+ 			return false;
+ 		}
+@@ -237,7 +239,7 @@
+ 	if (status != DMUB_STATUS_OK) {
+ 		if (status != DMUB_STATUS_POWER_STATE_D3) {
+ 			DC_ERROR("Error starting DMUB execution: status=%d\n", status);
+-			dc_dmub_srv_handle_failure(dc_dmub_srv);
++			dc_dmub_srv_handle_failure(dc_dmub_srv, __func__, status);
+ 		}
+ 		return false;
+ 	}
+@@ -284,14 +286,18 @@
+ 		} while (dc_dmub_srv->ctx->dc->debug.disable_timeout && status != DMUB_STATUS_OK);
+ 
+ 		if (status != DMUB_STATUS_OK) {
+-			DC_LOG_DEBUG("No reply for DMUB command: status=%d\n", status);
++			DC_LOG_DEBUG("No reply for DMUB command: status=%d\n", status);
++			if (cmd_list)
++				DC_LOG_ERROR("Yohaku DMUB idle wait: first command type=%u subtype=%u\n",
++					     cmd_list->cmd_common.header.type,
++					     cmd_list->cmd_common.header.sub_type);
+ 			if (!dmub->debug.timeout_info.timeout_occured) {
+ 				dmub->debug.timeout_info.timeout_occured = true;
+ 				if (cmd_list)
+ 					dmub->debug.timeout_info.timeout_cmd = *cmd_list;
+ 				dmub->debug.timeout_info.timestamp = dm_get_timestamp(dc_dmub_srv->ctx);
+ 			}
+-			dc_dmub_srv_handle_failure(dc_dmub_srv);
++			dc_dmub_srv_handle_failure(dc_dmub_srv, __func__, status);
+ 			return false;
+ 		}
+ 

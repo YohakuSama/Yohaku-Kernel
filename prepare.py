@@ -35,6 +35,10 @@ PATCH_FILES = (
     "dm-crypt-no-workqueue.patch",
     "mm-le9uo.patch",
     "amd-acp-hda-async.patch",
+    "amdgpu-rgba8888.patch",
+    "amdgpu-rgba8888-dce-crossbar.patch",
+    "mt7922-hif-diagnostics.patch",
+    "amdgpu-dmub-diagnostics.patch",
 )
 
 
@@ -148,7 +152,11 @@ def make_spec(source, profile, input_id=None):
         "Patch4:         block-cachy-mq-default.patch\n"
         "Patch5:         dm-crypt-no-workqueue.patch\n"
         "Patch6:         mm-le9uo.patch\n"
-        "Patch7:         amd-acp-hda-async.patch"
+        "Patch7:         amd-acp-hda-async.patch\n"
+        "Patch8:         amdgpu-rgba8888.patch\n"
+        "Patch9:         amdgpu-rgba8888-dce-crossbar.patch\n"
+        "Patch10:         mt7922-hif-diagnostics.patch\n"
+        "Patch11:         amdgpu-dmub-diagnostics.patch"
     )
     spec = replace_once(spec, "Patch1:         %{_patch_src}/misc/dkms-clang.patch\n%endif", patch_block)
     spec = replace_once(spec, "%setup -q %{?SOURCE10:-b 10} -n linux-%{_tag}", "%setup -q -n linux-" + KERNEL)
