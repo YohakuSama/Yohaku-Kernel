@@ -16,6 +16,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+# A sudo invocation must never create root-owned caches in the build checkout.
+sys.dont_write_bytecode = True
+
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 
