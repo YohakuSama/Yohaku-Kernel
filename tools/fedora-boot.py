@@ -16,6 +16,9 @@ import subprocess
 import sys
 import tempfile
 
+# A sudo invocation must never create root-owned caches in the build checkout.
+sys.dont_write_bytecode = True
+
 TOOLS = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("fedora_preflight", TOOLS / "fedora-preflight.py")
 preflight = importlib.util.module_from_spec(SPEC)
