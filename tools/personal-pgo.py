@@ -364,6 +364,26 @@ def convert(state, train, raw, outputs, converter, *arguments):
     profile_provenance(state, train, raw, outputs, converter)
 
 
+def choose_jobs(cpus, available_kib, requested=None):
+    """Bound compile concurrency by CPU affinity and a conservative RAM budget."""
+    require(cpus > 0, "No CPUs available")
+    limit = min(32, cpus)
+    if requested is not None:
+        require(1 <= requested <= limit, "Explicit jobs exceed available CPUs (max 32)")
+        return requested
+    # Keep 2 GiB free for the desktop, linker and filesystem overhead.
+    # 640 MiB/job is a starting estimate, not an OOM guarantee. Avoid
+    # oversubscribing SMT on this 16-GiB laptop even when zram is available.
+    require(available_kib >= 4 * 1024**2, "Less than 4 GiB RAM available; close heavy applications")
+    return max(1, min(limit, 16, (available_kib - 2 * 1024**2) // (640 * 1024)))
+
+
+def available_memory_kib():
+    match = re.search(r"(?m)^MemAvailable:\s+(\d+) kB$", Path("/proc/meminfo").read_text())
+    require(match is not None, "Cannot read available physical memory")
+    return int(match[1])
+
+
 def step_for(kver):
     if re.fullmatch(r"\d+\.\d+\.\d+-\d+(?:\.[1-9]\d*)?\.yohaku\.(?:pgo|lto\.propeller\.pgo[0-9a-f]{16})\.fc45\.x86_64", kver):
         return "accept"
@@ -385,12 +405,15 @@ def main():
     ap.add_argument("--build-only", action="store_true",
                     help="Build the current PGO stage without signing or deploying its output")
     ap.add_argument("--training-seconds", type=int, default=180)
-    ap.add_argument("--jobs", type=int, default=12, help="Kernel build parallelism for both fresh and resumed builds (default: 12)")
+    ap.add_argument("--jobs", type=int, help="Explicit compile jobs; default chooses up to 16 based on available RAM and CPU affinity")
     ap.add_argument("--suspend", action="store_true", help="Include real sleep/wake in final acceptance")
     ap.add_argument("--resume-build", action="store_true",
                     help="Explicitly resume an incomplete prepared RPM tree after checking frozen inputs")
     args = ap.parse_args()
-    require(1 <= args.jobs <= min(32, os.cpu_count() or 1), "Kernel build jobs must be between 1 and available logical CPUs (max 32)")
+    cpus = len(os.sched_getaffinity(0))
+    available = available_memory_kib()
+    args.jobs = choose_jobs(cpus, available, args.jobs)
+    print(f"Local build budget: {cpus} available logical CPUs, {available / 1024**2:.1f} GiB available RAM, {args.jobs} compile jobs", flush=True)
     require(os.geteuid() != 0, "Run as the desktop user, not sudo")
     require(args.training_seconds >= 120, "Use at least 120 seconds of mixed load per training stage")
     require("AMD Ryzen 9 7945HX" in Path("/proc/cpuinfo").read_text() and
