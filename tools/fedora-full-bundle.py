@@ -138,11 +138,19 @@ def main():
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--candidate", type=Path)
     group.add_argument("--bundle", type=Path)
+    group.add_argument("--preflight", action="store_true", help="Read-only deployment checks before a long local build")
     ap.add_argument("--legion-source", type=Path)
     args = ap.parse_args()
     os.environ["LC_ALL"] = "C"
     os.umask(0o077)
     evr, akmod, kmod = preflight()
+    if args.preflight:
+        print("PASS: Fedora deployment preflight, current NVIDIA Open, MOKs, fallback and boot space")
+        print("Current kernel:", platform.release(), "NVIDIA:", evr, "akmod:", akmod, kmod)
+        print("Default boot:", run("grubby", "--default-kernel", capture=True).strip())
+        print("Free /boot MiB:", shutil.disk_usage("/boot").free // 1024**2)
+        print("Read-only preflight; exact target RPM and module verification remains required.")
+        return
     STATE.mkdir(mode=0o700, exist_ok=True)
     st = STATE.lstat()
     require(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o077,
@@ -171,6 +179,7 @@ def main():
         u.verify_version_progression(info["kernel_base"], info["kernel"], platform.release())
         print("Verified full signed bundle:", bundle)
         print("Target kernel:", info["kernel"])
+        print("Preserve default boot:", run("grubby", "--default-kernel", capture=True).strip())
         print("Preview only; review transaction and keep stock/R4.1 boot entries:")
         print(shlex.join(preview_command(files)))
         print("After reviewed installation, run before reboot:")
