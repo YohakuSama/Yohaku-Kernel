@@ -22,6 +22,18 @@ class PersonalWorkflowTests(unittest.TestCase):
         self.assertFalse(personal.acceptance_matches({"status": "PASS"}, current, release))
         self.assertFalse(personal.acceptance_matches({**report, "status": "FAIL"}, current, release))
 
+    def test_memory_aware_concurrency(self):
+        mib = 1024
+        self.assertEqual(personal.choose_jobs(32, 11 * 1024 * mib), 14)
+        self.assertEqual(personal.choose_jobs(32, 15 * 1024 * mib), 16)
+        self.assertEqual(personal.choose_jobs(8, 15 * 1024 * mib), 8)
+        self.assertEqual(personal.choose_jobs(32, 6 * 1024 * mib), 6)
+        self.assertEqual(personal.choose_jobs(32, 12 * 1024 * mib, 20), 20)
+        with self.assertRaises(RuntimeError):
+            personal.choose_jobs(32, 3 * 1024 * mib)
+        with self.assertRaises(RuntimeError):
+            personal.choose_jobs(8, 12 * 1024 * mib, 16)
+
     def test_boot_phase_routing(self):
         self.assertEqual(personal.step_for("7.3.8-1.yohaku.fc45.x86_64"), "start")
         self.assertEqual(personal.step_for("7.3.8-2.yohaku.lto.afdo.train.fc45.x86_64"), "afdo")
