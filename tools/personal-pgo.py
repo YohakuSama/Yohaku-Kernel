@@ -87,6 +87,20 @@ def verify_build(root, profile, inputs):
         PROFILES[2]: r"\.yohaku\.(?:pgo|lto\.propeller\.pgo[0-9a-f]{16})\.fc45\.x86_64$",
     }
     require(re.search(patterns[profile], release), "Unexpected training/final release")
+    lock = read_json(LOCK)
+    prefix = f"{lock['kernel']['version']}-{lock.get('rpm_release', 1)}.yohaku."
+    require(release.startswith(prefix) and len(release.encode("ascii")) <= 64,
+            "PGO build release does not match current locked revision")
+    expected_inputs = {PROFILES[0]: set(), PROFILES[1]: {"yohaku.afdo"},
+                       PROFILES[2]: {"yohaku.afdo", "yohaku_cc_profile.txt", "yohaku_ld_profile.txt"}}
+    require(set(inputs) == expected_inputs[profile], "Incomplete or unexpected PGO inputs")
+    config = set((root / "verified-kernel.config").read_text().splitlines())
+    require({"CONFIG_CC_IS_CLANG=y", "CONFIG_LTO_CLANG_THIN=y", "CONFIG_AUTOFDO_CLANG=y",
+             "CONFIG_MZEN4=y", "CONFIG_SCHED_BORE=y", "CONFIG_MODULE_SIG_FORCE=y",
+             "CONFIG_SECURITY_SELINUX=y", "CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y"} <= config,
+            "Required compiler, performance or security configuration missing")
+    if profile != PROFILES[0]:
+        require("CONFIG_PROPELLER_CLANG=y" in config, "Propeller not enabled")
     if inputs:
         identity = metadata["input_id"]
         payload = {key: value for key, value in metadata.items() if key != "input_id"}
@@ -297,16 +311,24 @@ def stage(state, candidate, current, configure):
     print("Reboot manually, then run this same command again.", flush=True)
 
 
-def record(state, train, name, seconds):
+def record(state, train, name, seconds, conventional=False):
     release = (train / "pgo-kernel-release.txt").read_text().strip()
     require(platform.release() == release, "Boot the exact training kernel")
     run("nvidia-smi")
-    run("sudo", "bash", TOOLS / "install-updater.sh")
+    if conventional:
+        require(shutil.which("perf") is not None, "Install Fedora perf before training")
+        require(not Path("/sys/module/nouveau").exists() and
+                run("modinfo", "-F", "license", "nvidia", capture=True).strip() == "Dual MIT/GPL",
+                "NVIDIA Open required for PGO training")
+        collector = ("python3", TOOLS / "pgo-collect.py")
+    else:
+        run("sudo", "bash", TOOLS / "install-updater.sh")
+        collector = ("yohaku-pgo-collect",)
     raw = state / (name + ".perf.data")
     if not raw.exists():
         user = pwd.getpwuid(os.getuid()).pw_name
         print("Recording real system-wide kernel branches. Use your desktop normally during sampling.", flush=True)
-        run("sudo", "yohaku-pgo-collect", "record", "--train-dir", train, "--output", raw,
+        run("sudo", *collector, "record", "--train-dir", train, "--output", raw,
             "--", "runuser", "-u", user, "--", "python3", TOOLS / "benchmark-suite.py",
             "--repeats", "1", "--training-seconds", str(seconds), "--io-dir", Path.home(),
             "--output", state / (name + "-workload.json"))
@@ -358,6 +380,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--configure-nvidia-testing", action="store_true",
                     help="Explicitly allow a scoped NVIDIA-only testing source")
+    ap.add_argument("--fedora", action="store_true",
+                    help="Conventional Fedora 45; sign full bundles and print DNF preview, never install")
+    ap.add_argument("--build-only", action="store_true",
+                    help="Build the current PGO stage without signing or deploying its output")
     ap.add_argument("--training-seconds", type=int, default=180)
     ap.add_argument("--jobs", type=int, default=12, help="Kernel build parallelism for both fresh and resumed builds (default: 12)")
     ap.add_argument("--suspend", action="store_true", help="Include real sleep/wake in final acceptance")
@@ -369,7 +395,13 @@ def main():
     require(args.training_seconds >= 120, "Use at least 120 seconds of mixed load per training stage")
     require("AMD Ryzen 9 7945HX" in Path("/proc/cpuinfo").read_text() and
             "amd_lbr_v2" in Path("/proc/cpuinfo").read_text(), "This workflow is for the 7945HX with AMD LBR v2")
-    require(Path("/run/ostree-booted").exists(), "Fedora Atomic required")
+    atomic = Path("/run/ostree-booted").exists()
+    os_release = platform.freedesktop_os_release()
+    require(os_release.get("ID") == "fedora" and os_release.get("VERSION_ID") == "45"
+            and platform.machine() == "x86_64", "Fedora 45 x86_64 required")
+    require(atomic != args.fedora, "Use --fedora only on conventional Fedora; omit on Atomic")
+    require(not (args.fedora and args.configure_nvidia_testing),
+            "Conventional Fedora keeps installed driver and existing repository configuration")
     os.umask(0o077)
     state = ROOT / "dist/personal-pgo" / digest(LOCK)[:16]
     state.mkdir(parents=True, exist_ok=True)
@@ -377,11 +409,24 @@ def main():
     import fcntl
     with (state / "lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        current = booted()
+        current = {} if args.fedora else booted()
         step = step_for(platform.release())
         phase = {"start": "1/4 Prepare AutoFDO training kernel", "afdo": "2/4 AutoFDO / Propeller training kernel",
                  "propeller": "3/4 Propeller / final optimized kernel", "accept": "4/4 Final acceptance"}[step]
         print("[Yohaku] Workflow stage " + phase, flush=True)
+        def finish(candidate):
+            if args.build_only:
+                print("Verified local unsigned candidate:", candidate, flush=True)
+                if args.fedora:
+                    import shlex
+                    print(shlex.join(["sudo", "python3", str(TOOLS / "fedora-full-bundle.py"),
+                                      "--candidate", str(candidate)]), flush=True)
+                return
+            if args.fedora:
+                run("sudo", "python3", TOOLS / "fedora-full-bundle.py", "--candidate", candidate)
+            else:
+                stage(state, candidate, current, args.configure_nvidia_testing)
+
         afdo = state / "yohaku.afdo"
         cc = state / "yohaku_cc_profile.txt"
         ld = state / "yohaku_ld_profile.txt"
@@ -392,11 +437,11 @@ def main():
             require(platform.release() == release, "Wrong final optimized kernel")
             require(args.suspend, "Pass --suspend to include the required physical sleep/wake check")
             report = state / "acceptance.json"
-            if report.is_file() and acceptance_matches(read_json(report), current, release):
+            if not args.fedora and report.is_file() and acceptance_matches(read_json(report), current, release):
                 print("Acceptance already passed for this deployment:", report)
                 return
             run("python3", TOOLS / "release-check.py", "--expected", release, "--candidate", final,
-                "--output", report, "--suspend")
+                "--output", report, "--suspend", *(["--fedora"] if args.fedora else []))
             return
 
         # Freeze toolchain and converter before collecting private samples.
@@ -405,25 +450,25 @@ def main():
         mirror = ensure_mirror(state)
         train = build(state, image, mirror, PROFILES[0], {}, resume=args.resume_build, jobs=args.jobs)
         if step == "start":
-            stage(state, train, current, args.configure_nvidia_testing)
+            finish(train)
             return
         if step == "afdo":
-            raw = record(state, train, "afdo", args.training_seconds)
+            raw = record(state, train, "afdo", args.training_seconds, conventional=args.fedora)
             convert(state, train, raw, [afdo], converter, "convert-afdo",
                     "--train-dir", inside(train), "--perf-data", inside(raw), "--output", inside(afdo))
             prop_train = build(state, image, mirror, PROFILES[1], {"yohaku.afdo": afdo}, resume=args.resume_build, jobs=args.jobs)
-            stage(state, prop_train, current, args.configure_nvidia_testing)
+            finish(prop_train)
             return
         prop_train = state / PROFILES[1]
         verify_build(prop_train, PROFILES[1], {"yohaku.afdo": afdo})
-        raw = record(state, prop_train, "propeller", args.training_seconds)
+        raw = record(state, prop_train, "propeller", args.training_seconds, conventional=args.fedora)
         require((state / "afdo.perf.data.provenance.json").is_file(), "Missing AutoFDO provenance")
         profile_provenance(state, train, state / "afdo.perf.data", [afdo], converter)
         convert(state, prop_train, raw, [cc, ld], converter, "convert-propeller",
                 "--train-dir", inside(prop_train), "--perf-data", inside(raw),
                 "--output-prefix", inside(state / "yohaku"))
         final = build(state, image, mirror, PROFILES[2], final_inputs, resume=args.resume_build, jobs=args.jobs)
-        stage(state, final, current, args.configure_nvidia_testing)
+        finish(final)
 
 
 if __name__ == "__main__":
