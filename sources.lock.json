@@ -110,7 +110,7 @@
     "sources/mt7922-hif-diagnostics.patch": {
       "origin": "Yohaku R4 temporary diagnostic instrumentation; not an upstream fix",
       "license": "BSD-3-Clause-Clear",
-      "blob": "bf48f436fe9b23e031b869e4cec6cec1ae6259dd"
+      "blob": "287abb19260240f60cc7817b8825bd84ae5e4691"
     },
     "sources/amdgpu-dmub-diagnostics.patch": {
       "origin": "Yohaku R4 temporary diagnostic instrumentation; not an upstream fix",
