@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Prepare an EFI-signed GCC bundle without external modules or installation."""
+"""Prepare an EFI-signed Yohaku bundle without external modules or installation."""
 import argparse
 import importlib.util
 import json
@@ -80,8 +80,9 @@ def mount(path, target, readonly=True):
 
 
 def verify_bundle(inputs, output, kver):
-    names = {name + "-" + kver + ".rpm" for name in updater.kernel_parts()}
-    core = "kernel-yohaku-core-" + kver + ".rpm"
+    base = updater.infer_base_from_kver(kver)
+    names = {name + "-" + kver + ".rpm" for name in updater.kernel_parts(base)}
+    core = base + "-core-" + kver + ".rpm"
     require({p.name for p in output.iterdir()} == names | {"SHA256SUMS"},
             "Unexpected bundle files")
     sums = updater.manifest(output / "SHA256SUMS")
@@ -117,7 +118,8 @@ def make_bundle(source):
     for path in (inputs, prepared, unsigned, signed, certs, output, tools):
         path.mkdir(mode=0o700)
     base, kver = updater.candidate(source, inputs)
-    require(base == "kernel-yohaku" and kver == expected, "Expected current GCC candidate")
+    require(updater.KVER_RE.fullmatch(kver).group(1) == updater.KVER_RE.fullmatch(expected).group(1),
+            "Expected current source-lock revision")
     shutil.copyfile(TOOLS / "update-container.sh", tools / "update-container.sh")
     shutil.copyfile(KEYS / "efi.crt", certs / "efi.crt")
     packer = image(work, "packer",
@@ -125,7 +127,7 @@ def make_bundle(source):
     signer = image(work, "signer", "sbsigntools")
     common = ["podman", "run", "--rm", "--network=none",
               "--security-opt=no-new-privileges", "-e", "KERNEL_ONLY=1",
-              "-e", f"KVER={kver}", "-e", "KERNEL_BASE=kernel-yohaku",
+              "-e", f"KVER={kver}", "-e", f"KERNEL_BASE={base}",
               "-e", "LEGION_ENABLED=0",
               *mount(inputs, "/input"), *mount(tools, "/tools")]
     run(*common, *mount(prepared, "/prepared", False),
