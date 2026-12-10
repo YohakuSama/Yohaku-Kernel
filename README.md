@@ -2,7 +2,7 @@
 
 面向 **Lenovo Legion Pro 5 2023（AMD Ryzen 9 7945HX + NVIDIA GeForce RTX 4060）** 与 **Fedora Kinoite 45（Atomic / `rpm-ostree`）** 打造的定制 Linux 内核体系，兼顾游戏帧时间稳定性、桌面低延迟响应、编译吞吐、能耗控制、安全强制与原子可回滚性。
 
-当前实验候选（普通 Fedora 音频恢复回移植，尚未编译及实机验收）：**`0.2.0`（Linux `7.3.8`，`Release: 3.yohaku.fc45`）**，上游基础为 `CachyOS/linux` 标签 `cachyos-7.3.8-1`（精确锁定提交 `6cbeb8c5e34e49a3b4c59e9c9e80cc45d7e0d5a7`）。本仓库在构建阶段不会修改任何宿主机配置或部署树。
+当前 R5 完整优化源码候选：Linux `7.3.8`，RPM release `5`，目标 `7.3.8-5.yohaku.pgo.fc45.x86_64`。上游锁定 CachyOS `cachyos-7.3.8-1`（`6cbeb8c5e34e49a3b4c59e9c9e80cc45d7e0d5a7`），继承 R4.1 的十个有效补丁。普通 Fedora 本地 Clang/ThinLTO/AutoFDO/Propeller 三阶段构建、签名及部署预览见 [R5.md](R5.md)。R5 尚未完成实机编译和验收，R4.1 GCC 保留为回退。
 
 ---
 
@@ -28,11 +28,13 @@
 
 ---
 
-## 普通 Fedora 实机修复候选
+## 历史 R3 普通 Fedora 实机修复候选
 
 新增 AMD ACP rev 0x62 / HDA 同步睡眠恢复候选补丁，锁定原作者与来源。旧 Release 2 的实机结果不适用于 Release 3。部署检查、故障复现及验收门禁见 [FEDORA.md](FEDORA.md)。
 
 ## 快速审计与本地编译
+
+R5 完整版请使用 [R5.md](R5.md) 的本机 PGO 工作流。下方 GCC 命令仅供回退配方或基础审计参考，不生成最终 PGO 版本。
 
 源码与规范预检（无需容器或 root 权限）：
 
