@@ -16,10 +16,15 @@ class FedoraSignTests(unittest.TestCase):
         self.assertEqual(sign.expected_release({"kernel": {"version": "7.3.8"},
                                                 "rpm_release": 2}),
                          "7.3.8-2.yohaku.fc45.x86_64")
+        self.assertEqual(sign.expected_release({"kernel": {"version": "7.3.8"},
+                                                "rpm_release": "4.1"}),
+                         "7.3.8-4.1.yohaku.fc45.x86_64")
 
     def test_reject_invalid_release(self):
         for version, revision in [("7.3.8/evil", 2), ("7.3.8", 0),
-                                  ("7.3.8", True), ("7.3.8", "2")]:
+                                  ("7.3.8", True), ("7.3.8", "2"),
+                                  ("7.3.8", "4.0"), ("7.3.8", "4.01"),
+                                  ("7.3.8", "4.1/evil")]:
             with self.subTest(version=version, revision=revision):
                 with self.assertRaises(RuntimeError):
                     sign.expected_release({"kernel": {"version": version},

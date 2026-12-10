@@ -31,7 +31,7 @@ KERNEL_BASES = (
     "kernel-yohaku-propeller-lto",
 )
 KVER_RE = re.compile(
-    r"^(\d+\.\d+\.\d+-\d+)\.yohaku"
+    r"^(\d+\.\d+\.\d+-\d+(?:\.[1-9]\d*)?)\.yohaku"
     r"(?:\.pgo|\.lto(?:\.afdo(?:\.train|\.pgo[0-9a-f]{16})|\.prop\.train\.pgo[0-9a-f]{16}|\.propeller\.pgo[0-9a-f]{16})?)?"
     r"\.fc45\.x86_64$"
 )

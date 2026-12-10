@@ -343,7 +343,7 @@ def convert(state, train, raw, outputs, converter, *arguments):
 
 
 def step_for(kver):
-    if re.fullmatch(r"\d+\.\d+\.\d+-\d+\.yohaku\.(?:pgo|lto\.propeller\.pgo[0-9a-f]{16})\.fc45\.x86_64", kver):
+    if re.fullmatch(r"\d+\.\d+\.\d+-\d+(?:\.[1-9]\d*)?\.yohaku\.(?:pgo|lto\.propeller\.pgo[0-9a-f]{16})\.fc45\.x86_64", kver):
         return "accept"
     if ".lto.prop.train." in kver:
         return "propeller"

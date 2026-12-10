@@ -37,8 +37,6 @@ PATCH_FILES = (
     "amd-acp-hda-async.patch",
     "amdgpu-rgba8888.patch",
     "amdgpu-rgba8888-dce-crossbar.patch",
-    "mt7922-hif-diagnostics.patch",
-    "amdgpu-dmub-diagnostics.patch",
 )
 
 
@@ -106,7 +104,9 @@ def make_spec(source, profile, input_id=None):
             "Spec version does not match lock: " + macro,
         )
     rpm_release = LOCK.get("rpm_release", 1)
-    check(type(rpm_release) is int and rpm_release > 0, "Invalid Yohaku RPM release")
+    check((type(rpm_release) is int and rpm_release > 0)
+          or (type(rpm_release) is str and re.fullmatch(r"[1-9][0-9]*\.[1-9][0-9]*", rpm_release)),
+          "Invalid Yohaku RPM release")
     spec = replace_once(
         spec,
         "%define make_build make %{?_lto_args} %{?_smp_mflags}",
@@ -174,12 +174,9 @@ def make_spec(source, profile, input_id=None):
     spec = replace_once(
         spec, "%autopatch -p1 -v -M 9",
         f"%autopatch -p1 -v -M {len(PATCH_FILES) - 1}\n"
-        "    grep -Fq 'Yohaku HIF reply candidate:' drivers/net/wireless/mediatek/mt76/mt7921/mcu.c || exit 1\n"
-        "    grep -Fq 'Yohaku suspended MCU RX:' drivers/net/wireless/mediatek/mt76/mt7921/mcu.c || exit 1\n"
-        "    grep -Fq 'Yohaku DMUB failure:' drivers/gpu/drm/amd/display/dc/dc_dmub_srv.c || exit 1\n"
         "    grep -Fq 'SURFACE_PIXEL_FORMAT_GRPH_RGBA8888' drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c || exit 1\n"
         "    grep -Fq 'async suspend disabled to avoid ACP/HD Audio power up race' drivers/pci/quirks.c || exit 1\n"
-        "    echo 'PASS: RPM prep applied R3/R4 hardware patches'",
+        "    echo 'PASS: RPM prep applied retained hardware patches'",
     )
 
     anchor = "    # Enable Secure boot support\n"

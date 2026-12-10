@@ -156,11 +156,17 @@ def main():
         raw_file("CachyOS/linux", commit, "arch/x86/kernel/tsc_sync.c"),
     )
     new["kernel"].update(version=".".join(map(str, version[:3])), ref=args.kernel_tag, commit=commit)
-    new["rpm_release"] = (
-        lock.get("rpm_release", 1) + 1
-        if new["kernel"]["version"] == lock["kernel"]["version"]
-        else 1
-    )
+    revision = lock.get("rpm_release", 1)
+    require((type(revision) is int and revision > 0)
+            or (type(revision) is str and re.fullmatch(r"[1-9][0-9]*\.[1-9][0-9]*", revision)),
+            "Invalid source lock revision")
+    if new["kernel"]["version"] != lock["kernel"]["version"]:
+        new["rpm_release"] = 1
+    elif type(revision) is int:
+        new["rpm_release"] = revision + 1
+    else:
+        major, minor = map(int, revision.split("."))
+        new["rpm_release"] = f"{major}.{minor + 1}"
     ogc = lock["ogc"]
     if args.ogc_tag:
         require(args.ogc_base_commit is not None, "A reviewed OGC stable-base commit is required")

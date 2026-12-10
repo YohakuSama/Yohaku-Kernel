@@ -20,7 +20,7 @@ TOOLS = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("fedora_preflight", TOOLS / "fedora-preflight.py")
 preflight = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(preflight)
-KVER = re.compile(r"\d+\.\d+\.\d+-(?:\d+\.yohaku|\d+)\.fc45\.x86_64")
+KVER = re.compile(r"\d+\.\d+\.\d+-(?:\d+(?:\.[1-9]\d*)?\.yohaku|\d+)\.fc45\.x86_64")
 CERT = Path("/etc/pki/akmods/certs/public_key.der")
 EFI = Path("/var/lib/yohaku-signing")
 NVIDIA = ("nvidia", "nvidia_modeset", "nvidia_uvm", "nvidia_drm", "nvidia_peermem")

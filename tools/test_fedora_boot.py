@@ -13,6 +13,7 @@ class FedoraBootTests(unittest.TestCase):
     def test_package_families(self):
         self.assertIn("kernel-modules-extra", boot.package_names("7.3.8-300.fc45.x86_64"))
         self.assertIn("kernel-yohaku-modules", boot.package_names("7.3.8-3.yohaku.fc45.x86_64"))
+        self.assertIn("kernel-yohaku-modules", boot.package_names("7.3.8-4.1.yohaku.fc45.x86_64"))
         with self.assertRaises(RuntimeError):
             boot.package_names("../invalid")
 

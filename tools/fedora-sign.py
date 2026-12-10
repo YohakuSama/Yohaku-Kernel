@@ -27,7 +27,9 @@ BASE = "registry.fedoraproject.org/fedora:45"
 def expected_release(lock):
     version, revision = lock["kernel"]["version"], lock["rpm_release"]
     require(isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+", version)
-            and type(revision) is int and revision > 0, "Invalid source lock")
+            and ((type(revision) is int and revision > 0)
+                 or (type(revision) is str and re.fullmatch(r"[1-9][0-9]*\.[1-9][0-9]*", revision))),
+            "Invalid source lock")
     return f"{version}-{revision}.yohaku.fc45.x86_64"
 
 

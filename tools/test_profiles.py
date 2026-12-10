@@ -66,8 +66,6 @@ class ProfileTests(unittest.TestCase):
                     "amd-acp-hda-async.patch",
                     "amdgpu-rgba8888.patch",
                     "amdgpu-rgba8888-dce-crossbar.patch",
-                    "mt7922-hif-diagnostics.patch",
-                    "amdgpu-dmub-diagnostics.patch",
                     "SECURITY_SELINUX",
                 ):
                     self.assertIn(marker, spec)
@@ -78,11 +76,14 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(autopatches, [f"%autopatch -p1 -v -M {len(prepare.PATCH_FILES) - 1}"])
                 self.assertNotIn("%patch -P 10", prep)
                 self.assertNotIn("Enable-atomic-kernel-modesetting-by-default.patch", spec)
-                for marker in ("Yohaku HIF reply candidate:", "Yohaku suspended MCU RX:",
-                               "Yohaku DMUB failure:", "SURFACE_PIXEL_FORMAT_GRPH_RGBA8888",
+                for marker in ("SURFACE_PIXEL_FORMAT_GRPH_RGBA8888",
                                "async suspend disabled to avoid ACP/HD Audio power up race"):
                     self.assertIn(marker, prep)
-                self.assertIn("PASS: RPM prep applied R3/R4 hardware patches", prep)
+                self.assertIn("PASS: RPM prep applied retained hardware patches", prep)
+                self.assertNotIn("mt7922-hif-diagnostics.patch", spec)
+                self.assertNotIn("amdgpu-dmub-diagnostics.patch", spec)
+                self.assertNotIn("Yohaku HIF reply candidate:", prep)
+                self.assertNotIn("Yohaku DMUB failure:", prep)
                 self.assertNotIn("6.12.9-cb1.0", spec)
                 self.assertNotIn(".lto.lto", spec)
                 self.assertEqual(

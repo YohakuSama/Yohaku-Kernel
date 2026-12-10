@@ -378,7 +378,7 @@ def main():
     if args.supplemental and (args.output.name == "acceptance.json" or args.output.exists()
                              or args.output.with_suffix(".md").exists()):
         ap.error("Use a new separate supplemental report path; preserve earlier acceptance evidence")
-    if platform.release() != args.expected or not re.fullmatch(r"\d+\.\d+\.\d+-\d+\.yohaku\.(?:pgo|lto\.propeller\.pgo[0-9a-f]{16})\.fc45\.x86_64", args.expected):
+    if platform.release() != args.expected or not re.fullmatch(r"\d+\.\d+\.\d+-\d+(?:\.[1-9]\d*)?\.yohaku\.(?:pgo|lto\.propeller\.pgo[0-9a-f]{16})\.fc45\.x86_64", args.expected):
         ap.error("Boot the exact final AutoFDO + Propeller kernel before acceptance")
     command("sudo", "-v")
     report = {"kernel": platform.release(), "deployment": deployment_identity(require_clean=not args.supplemental),

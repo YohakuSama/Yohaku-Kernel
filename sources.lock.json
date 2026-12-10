@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "release": "0.2.0",
-  "rpm_release": 5,
+  "rpm_release": "4.1",
   "kernel": {
     "version": "7.3.8",
     "repository": "https://github.com/CachyOS/linux.git",
@@ -106,16 +106,6 @@
       "author": "Harry Wentland <harry.wentland@amd.com>",
       "license": "Preserve upstream per-file licenses",
       "blob": "4050769ea50380e91224de13ac608ff61623d68a"
-    },
-    "sources/mt7922-hif-diagnostics.patch": {
-      "origin": "Yohaku R4 temporary diagnostic instrumentation; not an upstream fix",
-      "license": "BSD-3-Clause-Clear",
-      "blob": "287abb19260240f60cc7817b8825bd84ae5e4691"
-    },
-    "sources/amdgpu-dmub-diagnostics.patch": {
-      "origin": "Yohaku R4 temporary diagnostic instrumentation; not an upstream fix",
-      "license": "MIT",
-      "blob": "b0dfe5794cd108acd62fc458a3e4856b2e4b65f6"
     }
   },
   "shared_identical_files": [

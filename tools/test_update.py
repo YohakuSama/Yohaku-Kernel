@@ -91,6 +91,7 @@ class BundleTests(unittest.TestCase):
             self.assertLessEqual(len(kver.encode("ascii")), 64)
         with self.assertRaises(RuntimeError):
             update.infer_base_from_kver("7.3.8-2.yohaku.lto.propeller.train.pgo0123456789abcdef.fc45.x86_64")
+        self.assertEqual(update.infer_base_from_kver("7.3.8-4.1.yohaku.fc45.x86_64"), "kernel-yohaku")
         # Upgrade GCC 7.3.8-1 -> 7.3.8-2
         update.verify_version_progression(
             "kernel-yohaku",
