@@ -62,16 +62,28 @@ def kernel_config(kver, candidate):
     return str(installed)
 
 
-def package_check(kver):
+def package_check(kver, conventional=False):
     base = "kernel-yohaku-propeller-lto"
     names = [base + suffix for suffix in ("", "-core", "-modules", "-devel", "-devel-matched")]
     for name in names:
-        result = command("rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}.%{ARCH}", name)
+        exact = name + "-" + kver if conventional else name
+        result = command("rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}.%{ARCH}", exact)
         verify(result == kver, f"{name}: {result}")
-    names += ["kmod-nvidia-open-" + kver, "kmod-legion-laptop-" + kver]
-    # OSTree deliberately normalizes file mtimes. Retain every other RPM
-    # verification attribute, including content digests and permissions.
-    command("sudo", "rpm", "-V", "--noscripts", "--nomtime", *names, timeout=600)
+    if conventional:
+        names = [name + "-" + kver for name in names]
+        nvidia = []
+        for family in ("kmod-nvidia-", "kmod-nvidia-open-"):
+            try:
+                command("rpm", "-q", family + kver)
+            except RuntimeError:
+                continue
+            nvidia.append(family + kver)
+        verify(len(nvidia) == 1, "Expected exactly one target NVIDIA kmod package")
+        names += nvidia + ["kmod-legion-laptop-" + kver]
+    else:
+        names += ["kmod-nvidia-open-" + kver, "kmod-legion-laptop-" + kver]
+    # Only OSTree normalizes file mtimes. Conventional Fedora checks them too.
+    command("sudo", "rpm", "-V", "--noscripts", *([] if conventional else ["--nomtime"]), *names, timeout=600)
     return names
 
 
@@ -121,13 +133,14 @@ def modules(kver):
         signer = command("modinfo", "-F", "signer", path)
         vermagic = command("modinfo", "-F", "vermagic", path)
         verify(signer and vermagic.split()[0] == kver, f"{name} signer/vermagic mismatch")
-        command("sudo", "python3", "/usr/local/libexec/yohaku/verify-module-signature.py",
+        command("sudo", "python3", TOOLS / "verify-module-signature.py",
                 path, "/etc/pki/akmods/certs/public_key.der", timeout=120)
         result[name] = {"signer": signer, "vermagic": vermagic,
                         "loaded": (Path("/sys/module") / name).exists()}
     verify(all(result[n]["loaded"] for n in ("nvidia", "nvidia_drm", "nvidia_modeset", "legion_laptop")),
            "Required graphics/Legion modules not loaded")
     verify(not Path("/sys/module/nouveau").exists(), "Unexpected loaded Nouveau module")
+    verify(command("modinfo", "-k", kver, "-F", "license", "nvidia") == "Dual MIT/GPL", "NVIDIA Open required")
     return result
 
 
@@ -308,7 +321,10 @@ def battery_transition():
     return result
 
 
-def deployment_identity(require_clean=True):
+def deployment_identity(require_clean=True, conventional=False):
+    if conventional:
+        return {"type": "conventional-fedora", "boot_id": read("/proc/sys/kernel/random/boot_id"),
+                "kernel": platform.release(), "driver": command("rpm", "-q", "xorg-x11-drv-nvidia.x86_64")}
     ds = json.loads(command("rpm-ostree", "status", "--json"))["deployments"]
     booted = [d for d in ds if d.get("booted")]
     verify(len(booted) == 1, "Cannot uniquely identify the booted deployment")
@@ -366,6 +382,7 @@ def journal():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--fedora", action="store_true", help="Conventional Fedora 45 acceptance")
     ap.add_argument("--expected", required=True)
     ap.add_argument("--candidate", required=True, type=Path)
     ap.add_argument("--output", required=True, type=Path)
@@ -380,8 +397,10 @@ def main():
         ap.error("Use a new separate supplemental report path; preserve earlier acceptance evidence")
     if platform.release() != args.expected or not re.fullmatch(r"\d+\.\d+\.\d+-\d+(?:\.[1-9]\d*)?\.yohaku\.(?:pgo|lto\.propeller\.pgo[0-9a-f]{16})\.fc45\.x86_64", args.expected):
         ap.error("Boot the exact final AutoFDO + Propeller kernel before acceptance")
+    if args.fedora == Path("/run/ostree-booted").exists():
+        ap.error("Use --fedora only on conventional Fedora; omit on Atomic")
     command("sudo", "-v")
-    report = {"kernel": platform.release(), "deployment": deployment_identity(require_clean=not args.supplemental),
+    report = {"kernel": platform.release(), "deployment": deployment_identity(require_clean=not args.supplemental, conventional=args.fedora),
               "scope": ("supplemental checks only; prior acceptance remains unchanged" if args.supplemental else
                         "personal functional acceptance; no game or comparative performance claim"),
               "checks": {}, "benchmark": None}
@@ -405,7 +424,7 @@ def main():
         check("battery_transition", battery_transition)
     else:
         check("kernel_config", lambda: kernel_config(args.expected, args.candidate))
-        check("rpm_integrity", lambda: package_check(args.expected))
+        check("rpm_integrity", lambda: package_check(args.expected, conventional=args.fedora))
         check("secure_boot_selinux", secure_boot)
         check("efi_signature", lambda: efi_signature(args.expected))
         check("external_module_signatures", lambda: modules(args.expected))
