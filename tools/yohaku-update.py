@@ -398,7 +398,7 @@ def driver_image_packages(base):
     return DRIVER_BUILD_PACKAGES + (() if base == "kernel-yohaku" else ("clang", "lld", "llvm"))
 
 
-def compatible_driver_image(tag, base, evr, kmod_evr):
+def compatible_driver_image(tag, base, evr, kmod_evr, akmod="akmod-nvidia-open"):
     """Only use a local root-owned image with exact NVIDIA packages and tools."""
     try:
         iid = run("podman", "image", "inspect", "--format", "{{.Id}}", tag, capture=True).strip()
@@ -407,26 +407,33 @@ def compatible_driver_image(tag, base, evr, kmod_evr):
             "--security-opt=no-new-privileges", iid, "bash", "-ec", r'''
 . /etc/os-release
 [[ "$ID" == fedora && "$VERSION_ID" == 45 && "$(uname -m)" == x86_64 ]]
-driver="$1"; kmod="$2"; shift 2
+driver="$1"; kmod="$2"; akmod="$3"; shift 3
+case "$akmod" in
+    akmod-nvidia-open) src=nvidia-open-kmod;;
+    akmod-nvidia) src=nvidia-kmod;;
+    *) exit 1;;
+esac
 [[ "$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' xorg-x11-drv-nvidia)" == "$driver" ]]
-[[ "$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' akmod-nvidia-open)" == "$kmod" ]]
-srpm="$(readlink -f /usr/src/akmods/nvidia-open-kmod.latest)"
-[[ -f "$srpm" && "$(rpm -qp --qf '%{NAME}' "$srpm")" == nvidia-open-kmod ]]
+[[ "$(rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' "$akmod")" == "$kmod" ]]
+srpm="$(readlink -f "/usr/src/akmods/$src.latest")"
+[[ -f "$srpm" && "$(rpm -qp --qf '%{NAME}' "$srpm")" == "$src" ]]
 [[ "$(rpm -qp --qf '%{EPOCH}:%{VERSION}-%{RELEASE}' "$srpm")" == "$kmod" ]]
 rpm -q "$@" >/dev/null
 [[ "$(rpm -q --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' zstd libzstd libzstd-devel | sort -u | wc -l)" -eq 1 ]]
-''', "check-driver-image", evr, kmod_evr, *driver_image_packages(base))
+''', "check-driver-image", evr, kmod_evr, akmod, *driver_image_packages(base))
         return iid
     except (subprocess.CalledProcessError, RuntimeError, OSError):
         return None
 
 
-def prepare_driver_image(context, base, kver, old, evr, kmod_evr):
+def prepare_driver_image(context, base, kver, old, evr, kmod_evr, akmod="akmod-nvidia-open"):
     """Reuse an exact previous driver toolchain; install only new kernel-devel."""
+    require(akmod in ("akmod-nvidia-open", "akmod-nvidia"), "Unsupported NVIDIA akmod package")
     image = "localhost/yohaku-update:" + kver
     old_image = "localhost/yohaku-update:" + old
     for tag in dict.fromkeys((image, old_image)):
-        prior = compatible_driver_image(tag, base, evr, kmod_evr)
+        prior = (compatible_driver_image(tag, base, evr, kmod_evr) if akmod == "akmod-nvidia-open"
+                 else compatible_driver_image(tag, base, evr, kmod_evr, akmod))
         if not prior:
             continue
         # A candidate may have the same NEVRA but different content. Always
@@ -467,10 +474,10 @@ RUN {dnf} install fedora-workstation-repositories
 ARG DRIVER_EVR
 ARG KMOD_EVR
 RUN {dnf} --refresh --enablerepo=rpmfusion-nonfree-nvidia-driver --enablerepo=rpmfusion-nonfree-updates-testing --setopt=install_weak_deps=False install \\
- akmod-nvidia-open-$KMOD_EVR.x86_64 xorg-x11-drv-nvidia-$DRIVER_EVR.x86_64 {packages}
+ {akmod}-$KMOD_EVR.x86_64 xorg-x11-drv-nvidia-$DRIVER_EVR.x86_64 {packages}
 RUN {dnf} distro-sync zstd libzstd libzstd-devel
 COPY kernel-devel.rpm /tmp/kernel-devel.rpm
-RUN {dnf} --setopt=install_weak_deps=False install /tmp/kernel-devel.rpm && rm /tmp/kernel-devel.rpm
+RUN rpm -K --nosignature /tmp/kernel-devel.rpm && rpm -i --nosignature /tmp/kernel-devel.rpm && rm /tmp/kernel-devel.rpm
 """
     (context / "Containerfile").write_text(dockerfile)
     print("No compatible local driver image; using persistent DNF cache:", cache, flush=True)
