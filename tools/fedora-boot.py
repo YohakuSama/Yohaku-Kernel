@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Check or explicitly repair one installed Fedora 45 GCC/stock boot image.
+"""Check or explicitly repair one installed Fedora 45 Yohaku/stock boot image.
 
 Never installs packages, enrolls keys, changes the default, or reboots.
 --repair changes only the named kernel's initramfs and boot arguments.
@@ -20,7 +20,7 @@ TOOLS = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("fedora_preflight", TOOLS / "fedora-preflight.py")
 preflight = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(preflight)
-KVER = re.compile(r"\d+\.\d+\.\d+-(?:\d+(?:\.[1-9]\d*)?\.yohaku|\d+)\.fc45\.x86_64")
+KVER = re.compile(r"\d+\.\d+\.\d+-(?:\d+(?:\.[1-9]\d*)?\.yohaku(?:\.pgo|\.lto(?:\.afdo(?:\.train|\.pgo[0-9a-f]{16})|\.prop\.train\.pgo[0-9a-f]{16}|\.propeller\.pgo[0-9a-f]{16})?)?|\d+)\.fc45\.x86_64")
 CERT = Path("/etc/pki/akmods/certs/public_key.der")
 EFI = Path("/var/lib/yohaku-signing")
 NVIDIA = ("nvidia", "nvidia_modeset", "nvidia_uvm", "nvidia_drm", "nvidia_peermem")
@@ -38,10 +38,21 @@ def run(*args):
 
 
 def package_names(kver):
-    require(KVER.fullmatch(kver) is not None, "Unsupported kernel release")
+    require(len(kver) <= 64 and KVER.fullmatch(kver) is not None, "Unsupported kernel release")
     if ".yohaku." in kver:
-        return ("kernel-yohaku", "kernel-yohaku-core", "kernel-yohaku-modules",
-                "kernel-yohaku-devel", "kernel-yohaku-devel-matched")
+        if ".lto.prop.train." in kver:
+            base = "kernel-yohaku-propeller-train-lto"
+        elif ".lto.propeller." in kver or ".yohaku.pgo." in kver:
+            base = "kernel-yohaku-propeller-lto"
+        elif ".lto.afdo.train." in kver:
+            base = "kernel-yohaku-afdo-train-lto"
+        elif ".lto.afdo." in kver:
+            base = "kernel-yohaku-afdo-lto"
+        elif ".yohaku.lto." in kver:
+            base = "kernel-yohaku-lto"
+        else:
+            base = "kernel-yohaku"
+        return tuple(base + suffix for suffix in ("", "-core", "-modules", "-devel", "-devel-matched"))
     return ("kernel", "kernel-core", "kernel-modules-core",
             "kernel-modules", "kernel-modules-extra")
 
@@ -128,7 +139,8 @@ def verify_installed(kver, image):
     require(len(versions) == 1, "Ambiguous NVIDIA userspace version")
     require(run("modinfo", "-k", kver, "-F", "license", "nvidia") == "Dual MIT/GPL",
             "NVIDIA Open kernel module required")
-    for module in ("mt7921e", "snd_hda_intel", "amdgpu", *NVIDIA):
+    external = (*NVIDIA, "legion_laptop") if (".yohaku.lto." in kver or ".yohaku.pgo." in kver) else NVIDIA
+    for module in ("mt7921e", "snd_hda_intel", "amdgpu", *external):
         filename = Path(run("modinfo", "-k", kver, "-F", "filename", module)).resolve()
         require(filename.is_file() and filename.is_relative_to(Path("/lib/modules", kver).resolve()),
                 "Invalid target module: " + module)
@@ -137,6 +149,9 @@ def verify_installed(kver, image):
                     "NVIDIA kernel/userspace version mismatch: " + module)
             vermagic = run("modinfo", "-k", kver, "-F", "vermagic", module).split()
             require(vermagic and vermagic[0] == kver, "Wrong module vermagic: " + module)
+            print(run(sys.executable, TOOLS / "verify-module-signature.py", filename, CERT))
+        elif module == "legion_laptop":
+            require(run("modinfo", "-k", kver, "-F", "vermagic", module).split()[0] == kver, "Wrong Legion vermagic")
             print(run(sys.executable, TOOLS / "verify-module-signature.py", filename, CERT))
 
 
