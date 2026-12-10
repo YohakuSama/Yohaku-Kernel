@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "release": "0.2.0",
-  "rpm_release": "4.1",
+  "rpm_release": 5,
   "kernel": {
     "version": "7.3.8",
     "repository": "https://github.com/CachyOS/linux.git",
