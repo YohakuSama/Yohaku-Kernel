@@ -17,6 +17,22 @@ class FedoraBootTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             boot.package_names("../invalid")
 
+    def test_r5_pgo_families(self):
+        cases = {
+            "7.3.8-5.yohaku.lto.fc45.x86_64": "kernel-yohaku-lto",
+            "7.3.8-5.yohaku.lto.afdo.train.fc45.x86_64": "kernel-yohaku-afdo-train-lto",
+            "7.3.8-5.yohaku.lto.afdo.pgo0123456789abcdef.fc45.x86_64": "kernel-yohaku-afdo-lto",
+            "7.3.8-5.yohaku.lto.prop.train.pgo0123456789abcdef.fc45.x86_64": "kernel-yohaku-propeller-train-lto",
+            "7.3.8-5.yohaku.pgo.fc45.x86_64": "kernel-yohaku-propeller-lto",
+        }
+        for kver, base in cases.items():
+            with self.subTest(kver=kver):
+                self.assertEqual(boot.package_names(kver), tuple(base + suffix for suffix in
+                                 ("", "-core", "-modules", "-devel", "-devel-matched")))
+        for invalid in ("7.3.8-5.yohaku.pgoBAD.fc45.x86_64", "7.3.8-5.yohaku.lto.prop.train.pgo123.fc45.x86_64"):
+            with self.assertRaises(RuntimeError):
+                boot.package_names(invalid)
+
     def test_initramfs(self):
         kver = "7.3.8-300.fc45.x86_64"
         listing = "\n".join("usr/lib/modules/" + kver + "/extra/nvidia/" +
