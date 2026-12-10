@@ -17,8 +17,8 @@ KERNEL_BASE="${KERNEL_BASE:-kernel-yohaku}"
 case "$KERNEL_BASE" in kernel-yohaku|kernel-yohaku-lto|kernel-yohaku-afdo-train-lto|kernel-yohaku-afdo-lto|kernel-yohaku-propeller-train-lto|kernel-yohaku-propeller-lto) ;; *) exit 1;; esac
 NVIDIA_AKMOD="${NVIDIA_AKMOD:-akmod-nvidia-open}"
 case "$NVIDIA_AKMOD" in
-    akmod-nvidia-open) nvidia_source=nvidia-open-kmod; open_flags=();;
-    akmod-nvidia) nvidia_source=nvidia-kmod; open_flags=(--define "_with_kmod_nvidia_open 1" --with kmod_nvidia_open);;
+    akmod-nvidia-open) nvidia_source=nvidia-open-kmod; nvidia_pkg=kmod-nvidia-open; open_flags=();;
+    akmod-nvidia) nvidia_source=nvidia-kmod; nvidia_pkg=kmod-nvidia; open_flags=(--with kmod_nvidia_open);;
     *) exit 1;;
 esac
 LEGION_ENABLED="${LEGION_ENABLED:-0}"
@@ -210,9 +210,11 @@ rpmbuild \
     --define "_kmodtool_signmodules 0" \
     "${open_flags[@]}" \
     --rebuild "$srpm"
-packages=(/tmp/nvidia-build/RPMS/*/kmod-nvidia-open-*.rpm)
+packages=(/tmp/nvidia-build/RPMS/*/"$nvidia_pkg-$KVER"-*.rpm)
 [[ "${#packages[@]}" -eq 1 ]]
 original="${packages[0]}"
+[[ "$(rpm -qp --qf '%{NAME}' "$original")" == "$nvidia_pkg-$KVER" ]]
+[[ "$(rpm -qp --qf '%{EPOCHNUM}:%{VERSION}-%{RELEASE}' "$original")" == "$KMOD_EVR" ]]
 rpm -K --nosignature "$original"
     cp "$original" /prepared/nvidia.rpm
     extract "$original" /tmp/unsigned-nvidia
@@ -221,6 +223,10 @@ rpm -K --nosignature "$original"
         [[ "${#modules[@]}" -eq 1 ]]
         module="${modules[0]}"
         [[ -z "$(modinfo -F signer "$module")" ]]
+        case "$name" in
+            nvidia-peermem) [[ "$(modinfo -F license "$module")" == "Dual BSD/GPL" ]];;
+            *) [[ "$(modinfo -F license "$module")" == "Dual MIT/GPL" ]];;
+        esac
         vermagic="$(modinfo -F vermagic "$module")"
         [[ "${vermagic%% *}" == "$KVER" ]]
         [[ "$(modinfo -F version "$module")" == "$version" ]]
@@ -269,13 +275,14 @@ original=/prepared/nvidia.rpm
 rpm -K --nosignature "$original"
 add_provide=0
 if ! rpm -qp --provides "$original" | grep -Fx "nvidia-kmod = $KMOD_EVR" >/dev/null; then
+    [[ "$NVIDIA_AKMOD" == akmod-nvidia-open ]]
     rpm -q --requires xorg-x11-drv-nvidia | grep -E '^nvidia-kmod([[:space:]]|$)'
     rpm -q --provides xorg-x11-drv-nvidia | grep -E '^nvidia-open-kmod-common([[:space:]]|$)'
     rpm -qp --provides "$original" | grep -Fx "nvidia-open-kmod = $KMOD_EVR"
     add_provide=1
 fi
 repack "$original" nvidia /output "$add_provide"
-final=(/output/kmod-nvidia-open-*.rpm)
+final=(/output/"$nvidia_pkg-$KVER"-*.rpm)
 [[ "${#final[@]}" -eq 1 ]]
 extract "${final[0]}" /tmp/verify
 for name in nvidia nvidia-drm nvidia-modeset nvidia-uvm nvidia-peermem; do
